@@ -1,0 +1,42 @@
+name: Weekly Economic Calendar Sync
+
+on:
+  schedule:
+    # Runs once every Sunday at 21:00 UTC (Monday 02:30 IST) right when the new week publishes
+    - cron: '0 21 * * 0'
+    # Optional mid-week backup refresh every Wednesday at 06:00 UTC (handles rescheduled events)
+    - cron: '0 6 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-calendar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch weekly calendar and sync to Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: node scripts/fetch-calendar.mjs
+
+      - name: Commit updated data/calendar.json if changed
+        run: |
+          if [ -n "$(git status --porcelain data/calendar.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/calendar.json
+            git commit -m "chore(calendar): weekly economic releases sync"
+            git push
+          else
+            echo "No changes in data/calendar.json"
+          fi
