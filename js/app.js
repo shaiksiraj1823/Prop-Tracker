@@ -14,7 +14,9 @@ import {
   upsertTrade,
   insertLedgerEntry,
   uploadChartBlob,
-  loadCalendarEvents
+  loadCalendarEvents,
+  loadMyFeedback,
+  submitFeedbackReport
 } from './store.js';
 import { isSupabaseConfigured } from './config.js';
 import { FIRM_DIRECTORY, TIMEZONES, createSeedData } from './firms.js';
@@ -27,6 +29,7 @@ const ACCOUNT_SIZES = [5000, 10000, 25000, 50000, 100000, 150000, 200000, 300000
 let currentUser = null;
 let deferredInstallPrompt = null;
 let calendarFeed = { updated_at: null, source: 'Loading...', events: [] };
+let myFeedback = [];
 
 const ui = {
   activeTab: 'calendar',
@@ -361,9 +364,10 @@ async function enterApp() {
   if (isCloudMode() && currentUser) { badge.textContent = 'Cloud Sync'; badge.classList.add('cloud'); }
   else { badge.textContent = 'Local'; badge.classList.remove('cloud'); }
 
-  const [loaded, cal] = await Promise.all([loadAllData(currentUser, TODAY_ISO), loadCalendarEvents()]);
+  const [loaded, cal, fb] = await Promise.all([loadAllData(currentUser, TODAY_ISO), loadCalendarEvents(), loadMyFeedback(currentUser)]);
   state = loaded;
   calendarFeed = cal;
+  myFeedback = fb || [];
   applyTheme();
   render();
 }
@@ -934,6 +938,34 @@ function renderSettings() {
         </div>
       </div>
 
+      <div class="card stack">
+        <div class="between">
+          <div>
+            <strong>Bug Reports &amp; Feature Requests</strong>
+            <div class="muted" style="font-size:12px;">Found a bug or want an improvement? Send it straight to the developer.</div>
+          </div>
+          <button type="button" id="openFeedbackBtn" class="btn btn-primary btn-sm">Report Bug / Idea</button>
+        </div>
+        ${myFeedback.length ? `
+          <div class="divider" style="margin:0;"></div>
+          <div class="stack" style="gap:8px;">
+            <div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;">Your Submitted Reports</div>
+            ${myFeedback.slice(0, 5).map((fb) => `
+              <div class="between" style="background:var(--bg);border:1px solid var(--border);border-radius:11px;padding:9px 11px;font-size:12px;">
+                <div style="min-width:0;flex:1;">
+                  <div class="row" style="gap:6px;">
+                    <span class="badge ${fb.category === 'Bug / Issue' ? 'badge-loss' : fb.category === 'Feature Request' ? 'badge-open' : 'badge-be'}">${esc(fb.category)}</span>
+                    <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fb.title)}</strong>
+                  </div>
+                  <div class="muted" style="font-size:11px;margin-top:2px;">${esc(fb.pageSection)} · ${String(fb.createdAt || '').slice(0, 10)}</div>
+                </div>
+                <span class="badge ${fb.status === 'Fixed' ? 'badge-win' : fb.status === 'Planned' ? 'badge-open' : ''}">${esc(fb.status || 'New')}</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+
       <div class="card between">
         <div>
           <strong>Install as Mobile / Desktop App (PWA)</strong>
@@ -1028,6 +1060,8 @@ function bindPageEvents() {
       else new Notification(title, { body, icon: './icons/icon-192.png' });
       toast('Test notification sent');
     };
+    const fbBtn = document.getElementById('openFeedbackBtn');
+    if (fbBtn) fbBtn.onclick = () => openFeedbackModal();
     document.getElementById('installPwaBtn').onclick = async () => {
       if (deferredInstallPrompt) {
         deferredInstallPrompt.prompt();
@@ -1679,10 +1713,96 @@ function openLedgerModal(preAccId = '') {
   };
 }
 
+function openFeedbackModal() {
+  let shotBlob = null;
+  let shotExt = 'webp';
+  const curSection = ui.activeTab.charAt(0).toUpperCase() + ui.activeTab.slice(1);
+  const deviceInfo = `${navigator.userAgent.slice(0, 120)} | ${window.innerWidth}x${window.innerHeight} | standalone:${window.matchMedia('(display-mode: standalone)').matches}`;
+
+  openModal(`
+    <div class="modal-sheet stack" style="max-width:500px;">
+      <div class="between">
+        <div>
+          <strong style="font-size:16px;">Report a Bug or Idea</strong>
+          <div class="muted" style="font-size:12px;">Share issues, improvements, or feature requests.</div>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal>×</button>
+      </div>
+      <form id="feedbackForm" class="stack" style="gap:12px;">
+        <div class="grid-2">
+          <div class="field"><label>Type</label>
+            <select name="category">
+              <option>Bug / Issue</option>
+              <option>Feature Request</option>
+              <option>Improvement</option>
+              <option>Other</option>
+            </select>
+          </div>
+          <div class="field"><label>Section</label>
+            <select name="pageSection">
+              ${['Calendar', 'Journal', 'Accounts', 'Settings', 'Login', 'General'].map((s) => `<option ${s === curSection ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="field"><label>Short Title</label><input name="title" required placeholder="e.g. Calendar event time off / Add CSV import" /></div>
+        <div class="field"><label>Details</label><textarea name="details" rows="4" required placeholder="What happened, or what would you like improved?"></textarea></div>
+        <div class="field">
+          <label>Optional Screenshot (auto-compressed WebP)</label>
+          <label class="upload-zone" style="padding:14px;">
+            <input id="fbShotInput" type="file" accept="image/*" class="hidden" />
+            <div id="fbShotPrev"><span class="muted" style="font-size:12px;">Tap to attach screenshot (optional)</span></div>
+          </label>
+        </div>
+        <div class="muted" style="font-size:11px;">Device info is attached automatically to help debug mobile issues.</div>
+        <div class="row" style="justify-content:flex-end;">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" id="fbSubmitBtn" class="btn btn-primary">Submit Report</button>
+        </div>
+      </form>
+    </div>
+  `);
+
+  document.getElementById('fbShotInput').onchange = async (e) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    try {
+      const c = await compressChartToWebP(f);
+      shotBlob = c.blob; shotExt = c.ext;
+      document.getElementById('fbShotPrev').innerHTML = `<img src="${c.dataUrl}" alt="Screenshot" style="max-height:120px;border-radius:8px;" /><div class="muted" style="font-size:11px;margin-top:4px;">${c.sizeKb} KB WebP ready</div>`;
+    } catch (err) { toast(err.message); }
+  };
+
+  document.getElementById('feedbackForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('fbSubmitBtn');
+    btn.disabled = true; btn.textContent = 'Sending...';
+    const fd = new FormData(e.target);
+    try {
+      const saved = await submitFeedbackReport(currentUser, {
+        id: `fb_${Date.now()}`,
+        category: fd.get('category'),
+        pageSection: fd.get('pageSection'),
+        title: String(fd.get('title') || '').trim(),
+        details: String(fd.get('details') || '').trim(),
+        deviceInfo,
+        screenshotBlob: shotBlob,
+        screenshotExt: shotExt
+      });
+      myFeedback.unshift(saved);
+      closeModal();
+      if (ui.activeTab === 'settings') render();
+      toast('Thanks! Report submitted.');
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Submit Report';
+      toast(err.message || 'Could not submit report');
+    }
+  };
+}
+
 // =============================================================================
 // BOOT (Global nav + PWA service worker + Auth check)
 // =============================================================================
 document.querySelectorAll('.nav-btn').forEach((b) => { b.onclick = () => { ui.activeTab = b.dataset.tab; render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }; });
+document.getElementById('topFeedbackBtn').onclick = () => openFeedbackModal();
 document.getElementById('notifBellBtn').onclick = () => openNotificationsModal();
 document.getElementById('topAddAccountBtn').onclick = () => openAddAccountModal();
 

@@ -225,3 +225,41 @@ grant select, insert, update, delete on public.accounts to authenticated, servic
 grant select, insert, update, delete on public.trades to authenticated, service_role;
 grant select, insert, update, delete on public.ledger_entries to authenticated, service_role;
 
+-- -----------------------------------------------------------------------------
+-- 8. BUG REPORTS, IMPROVEMENTS & FEATURE REQUESTS
+-- Users can submit reports and see only their own status.
+-- You (owner) view ALL reports in Supabase -> Table Editor -> feedback_reports
+-- (or attach a free Database Webhook to Telegram / Discord / Email!).
+-- -----------------------------------------------------------------------------
+create table if not exists public.feedback_reports (
+  id text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  user_email text default '',
+  category text not null default 'Bug / Issue' check (category in ('Bug / Issue', 'Feature Request', 'Improvement', 'Other')),
+  page_section text default 'General',
+  title text not null,
+  details text not null,
+  device_info text default '',
+  screenshot_path text default '',
+  status text not null default 'New' check (status in ('New', 'Reviewing', 'Planned', 'Fixed')),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists feedback_user_idx on public.feedback_reports(user_id, created_at desc);
+
+alter table public.feedback_reports enable row level security;
+
+drop policy if exists "Users insert own feedback" on public.feedback_reports;
+create policy "Users insert own feedback" on public.feedback_reports
+  for insert to authenticated
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Users read own feedback" on public.feedback_reports;
+create policy "Users read own feedback" on public.feedback_reports
+  for select to authenticated
+  using (auth.uid() = user_id);
+
+grant select, insert on public.feedback_reports to authenticated;
+grant select, insert, update, delete on public.feedback_reports to service_role;
+
+

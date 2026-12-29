@@ -377,3 +377,82 @@ export async function loadCalendarEvents() {
   } catch {}
   return { updated_at: null, source: 'Offline', events: [] };
 }
+
+// -----------------------------------------------------------------------------
+// Bug Reports, Improvements & Feature Requests
+// -----------------------------------------------------------------------------
+const LOCAL_FEEDBACK_KEY = 'proptrack_feedback_local_v1';
+
+export async function loadMyFeedback(user) {
+  if (!supabase || !user) {
+    try {
+      const raw = localStorage.getItem(LOCAL_FEEDBACK_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch { return []; }
+  }
+  const { data, error } = await supabase
+    .from('feedback_reports')
+    .select('*')
+    .eq('user_id', user.id)
+    .order('created_at', { ascending: false });
+  if (error) return [];
+  return (data || []).map((r) => ({
+    id: r.id,
+    category: r.category,
+    pageSection: r.page_section,
+    title: r.title,
+    details: r.details,
+    status: r.status || 'New',
+    createdAt: r.created_at
+  }));
+}
+
+export async function submitFeedbackReport(user, report) {
+  const localItem = {
+    id: report.id,
+    category: report.category,
+    pageSection: report.pageSection,
+    title: report.title,
+    details: report.details,
+    status: 'New',
+    createdAt: new Date().toISOString()
+  };
+
+  if (!supabase || !user) {
+    try {
+      const list = await loadMyFeedback(null);
+      list.unshift(localItem);
+      localStorage.setItem(LOCAL_FEEDBACK_KEY, JSON.stringify(list));
+    } catch {}
+    return localItem;
+  }
+
+  let screenshotPath = '';
+  if (report.screenshotBlob) {
+    try {
+      screenshotPath = await uploadChartBlob(user, `feedback_${report.id}`, 'shot', report.screenshotBlob, report.screenshotExt || 'webp');
+    } catch {
+      screenshotPath = '';
+    }
+  }
+
+  const { error } = await supabase.from('feedback_reports').insert({
+    id: report.id,
+    user_id: user.id,
+    user_email: user.email || '',
+    category: report.category,
+    page_section: report.pageSection,
+    title: report.title,
+    details: report.details,
+    device_info: report.deviceInfo || '',
+    screenshot_path: screenshotPath,
+    status: 'New'
+  });
+  if (error) {
+    if (/relation.*feedback_reports|does not exist/i.test(error.message || '')) {
+      throw new Error('Feedback table is not set up yet — run the feedback_reports SQL in Supabase SQL Editor.');
+    }
+    throw error;
+  }
+  return localItem;
+}
