@@ -12,6 +12,7 @@ import {
   saveSettings,
   upsertAccount,
   upsertTrade,
+  deleteTrade,
   insertLedgerEntry,
   uploadChartBlob,
   loadCalendarEvents,
@@ -679,7 +680,10 @@ function renderJournalTrades(trades) {
               <span class="muted">${t.direction} · ${t.size} ${t.unit}</span>
               ${acc ? `<span class="badge">${esc(acc.firmName)}</span>` : ''}
             </div>
-            <div class="num" style="text-align:right;"><strong class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? 'Open' : fmtUsd(t.pnl, true)}</strong><div class="muted" style="font-size:11px;">${t.date}</div></div>
+            <div class="row" style="gap:10px;">
+              <div class="num" style="text-align:right;"><strong class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? 'Open' : fmtUsd(t.pnl, true)}</strong><div class="muted" style="font-size:11px;">${t.date}</div></div>
+              <button type="button" class="btn btn-sm btn-danger" data-del-trade="${t.id}" title="Delete journal entry" aria-label="Delete journal entry">Delete</button>
+            </div>
           </div>
         </div>`;
       }).join('')}
@@ -694,7 +698,10 @@ function renderJournalNotebook(trades) {
     return `<div class="card clickable stack" style="gap:8px;" data-edit-trade="${t.id}">
       <div class="between">
         <div class="row"><strong>${esc(t.title || t.symbol || 'Untitled')}</strong><span class="badge ${outcomeBadge(t.outcome)}">${t.outcome === 'Open' ? 'In Trade' : t.outcome}</span>${acc ? `<span class="badge">${esc(acc.firmName)}</span>` : ''}</div>
-        <strong class="num ${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? '—' : fmtUsd(t.pnl, true)}</strong>
+        <div class="row" style="gap:10px;">
+          <strong class="num ${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? '—' : fmtUsd(t.pnl, true)}</strong>
+          <button type="button" class="btn btn-sm btn-danger" data-del-trade="${t.id}" title="Delete journal entry" aria-label="Delete journal entry">Delete</button>
+        </div>
       </div>
       ${t.whyNote ? `<div style="font-size:12px;"><strong>Before:</strong> <span class="muted">${esc(t.whyNote)}</span></div>` : ''}
       ${t.duringNote ? `<div style="font-size:12px;"><strong>During:</strong> <span class="muted">${esc(t.duringNote)}</span></div>` : ''}
@@ -1018,6 +1025,9 @@ function bindPageEvents() {
     const nm = document.getElementById('jNextMonth'); if (nm) nm.onclick = () => { ui.journalMonth = shiftMonthStr(ui.journalMonth, 1); render(); };
     document.querySelectorAll('[data-day-open]').forEach((b) => { b.onclick = () => openDayModal(b.dataset.dayOpen); });
     document.querySelectorAll('[data-edit-trade]').forEach((b) => { b.onclick = () => openEditTrade(b.dataset.editTrade); });
+    document.querySelectorAll('[data-del-trade]').forEach((b) => {
+      b.onclick = (e) => { e.stopPropagation(); handleDeleteTrade(b.dataset.delTrade); };
+    });
   } else if (ui.activeTab === 'accounts') {
     document.getElementById('accAddBtn').onclick = () => openAddAccountModal();
     document.querySelectorAll('[data-acc-sub]').forEach((b) => { b.onclick = () => { ui.accountsSubTab = b.dataset.accSub; render(); }; });
@@ -1133,13 +1143,16 @@ function openDayModal(dateStr) {
       <div class="between"><div><strong style="font-size:16px;">${p.dow}, ${p.mon} ${p.day} (${dateStr})</strong><div class="muted" style="font-size:12px;">${list.length} trade${list.length === 1 ? '' : 's'}</div></div><button type="button" class="icon-btn" data-close-modal>×</button></div>
       ${list.length === 0 ? `<div class="empty">No trades on this day.</div>` : list.map((t) => {
         const acc = getAccount(t.accountId);
-        return `<div class="card clickable between" style="padding:12px;" data-day-edit="${t.id}"><div><div class="row"><span class="badge ${outcomeBadge(t.outcome)}">${t.outcome === 'Open' ? 'In Trade' : t.outcome}</span><strong>${esc(t.symbol || t.title)}</strong></div><div class="muted" style="font-size:12px;">${acc ? `${esc(acc.firmName)} — ${esc(acc.nickname)}` : 'Unassigned'}</div></div><strong class="num ${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? 'Open' : fmtUsd(t.pnl, true)}</strong></div>`;
+        return `<div class="card clickable between" style="padding:12px;" data-day-edit="${t.id}"><div><div class="row"><span class="badge ${outcomeBadge(t.outcome)}">${t.outcome === 'Open' ? 'In Trade' : t.outcome}</span><strong>${esc(t.symbol || t.title)}</strong></div><div class="muted" style="font-size:12px;">${acc ? `${esc(acc.firmName)} — ${esc(acc.nickname)}` : 'Unassigned'}</div></div><div class="row" style="gap:8px;"><strong class="num ${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.outcome === 'Open' ? 'Open' : fmtUsd(t.pnl, true)}</strong><button type="button" class="btn btn-sm btn-danger" data-day-del="${t.id}">Delete</button></div></div>`;
       }).join('')}
       <button type="button" class="btn btn-primary btn-full" id="dayAddBtn">+ Add Journal for ${p.mon} ${p.day}</button>
     </div>
   `);
   document.getElementById('dayAddBtn').onclick = () => openLogTradeChoice('', dateStr);
   document.querySelectorAll('[data-day-edit]').forEach((el) => { el.onclick = () => openEditTrade(el.dataset.dayEdit); });
+  document.querySelectorAll('[data-day-del]').forEach((btn) => {
+    btn.onclick = (e) => { e.stopPropagation(); handleDeleteTrade(btn.dataset.dayDel); };
+  });
 }
 
 function openLogTradeChoice(preAccId = '', preDate = TODAY_ISO) {
@@ -1195,12 +1208,24 @@ function openManualNotebook(existing = null, preAccId = '', preDate = TODAY_ISO)
       <div class="field"><label>What I learned</label><textarea name="learnedNote" rows="3" placeholder="What to repeat, avoid, or change...">${esc(t.learnedNote)}</textarea></div>
 
       <div class="row" style="justify-content:flex-end;border-top:1px solid var(--border);padding-top:14px;">
+        ${existing
+          ? `<button type="button" id="delManualBtn" class="btn btn-danger" style="margin-right:auto;">Delete</button>`
+          : `<button type="button" id="discardManualBtn" class="btn btn-danger" style="margin-right:auto;">Delete Draft</button>`}
         <button type="button" class="btn" data-close-modal>Cancel</button>
         <button type="submit" class="btn btn-primary">${existing ? 'Update Journal' : 'Add Journal'}</button>
       </div>
     </form>
   `, true);
 
+  if (existing) {
+    document.getElementById('delManualBtn').onclick = () => handleDeleteTrade(existing.id);
+  } else {
+    document.getElementById('discardManualBtn').onclick = () => {
+      chartDraft = { beforeDataUrl: '', beforeBlob: null, beforeExt: 'webp', afterDataUrl: '', afterBlob: null, afterExt: 'webp' };
+      closeModal();
+      toast('Draft discarded');
+    };
+  }
   document.getElementById('beforeFile').onchange = async (e) => {
     const f = e.target.files?.[0]; if (!f) return;
     try {
@@ -1244,12 +1269,23 @@ function openStructuredForm(existing = null, preAccId = '', preDate = TODAY_ISO)
         <div class="field"><label>Tags / Setup</label><input name="setup" value="${esc(t.setup)}" placeholder="Breakout, London..." /></div>
         <div class="field"><label>Notes</label><textarea name="whyNote" rows="2" placeholder="What went well?">${esc(t.whyNote)}</textarea></div>
         <div class="row" style="justify-content:flex-end;">
+          ${existing
+            ? `<button type="button" id="delStructBtn" class="btn btn-danger" style="margin-right:auto;">Delete</button>`
+            : `<button type="button" id="discardStructBtn" class="btn btn-danger" style="margin-right:auto;">Delete Draft</button>`}
           <button type="button" class="btn" data-close-modal>Cancel</button>
           <button type="submit" class="btn btn-primary">${existing ? 'Update Trade' : 'Add Journal'}</button>
         </div>
       </form>
     </div>
   `);
+  if (existing) {
+    document.getElementById('delStructBtn').onclick = () => handleDeleteTrade(existing.id);
+  } else {
+    document.getElementById('discardStructBtn').onclick = () => {
+      closeModal();
+      toast('Draft discarded');
+    };
+  }
   document.getElementById('structForm').onsubmit = (e) => handleSaveTrade(e, 'structured', t.id);
 }
 
@@ -1322,6 +1358,36 @@ async function handleSaveTrade(e, mode, existingId) {
     toast(old ? 'Journal updated' : 'Journal saved');
   } catch (err) {
     toast(err.message || 'Could not save trade');
+  }
+}
+
+async function handleDeleteTrade(tradeId) {
+  const trade = state.trades.find((x) => x.id === tradeId);
+  if (!trade) return;
+  if (!confirm('Delete this journal entry? This will also adjust the linked prop account balance.')) return;
+
+  try {
+    if (isCloudMode() && currentUser) {
+      await deleteTrade(currentUser, trade);
+    }
+
+    const acc = getAccount(trade.accountId);
+    if (acc) {
+      acc.balance -= Number(trade.pnl) || 0;
+      acc.equity = acc.balance;
+      acc.tradingDays = Math.max(0, (Number(acc.tradingDays) || 0) - 1);
+      if (isCloudMode() && currentUser) {
+        await upsertAccount(currentUser, acc);
+      }
+    }
+
+    state.trades = state.trades.filter((x) => x.id !== tradeId);
+    saveLocalSnapshot(state);
+    closeModal();
+    render();
+    toast('Journal deleted');
+  } catch (err) {
+    toast(err.message || 'Could not delete journal');
   }
 }
 

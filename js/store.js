@@ -329,6 +329,16 @@ export async function upsertTrade(user, trade) {
   if (error) throw error;
 }
 
+export async function deleteTrade(user, trade) {
+  if (!supabase || !user || !trade) return;
+  const { error } = await supabase.from('trades').delete().eq('id', trade.id).eq('user_id', user.id);
+  if (error) throw error;
+  const paths = [trade.beforeChartPath, trade.afterChartPath].filter(Boolean);
+  if (paths.length) {
+    try { await supabase.storage.from('trade-charts').remove(paths); } catch {}
+  }
+}
+
 export async function insertLedgerEntry(user, accountId, entry) {
   if (!supabase || !user) return;
   const { error } = await supabase.from('ledger_entries').insert({
