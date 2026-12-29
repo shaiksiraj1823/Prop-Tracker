@@ -1,4 +1,4 @@
-const CACHE_NAME = 'proptrack-shell-v1';
+const CACHE_NAME = 'proptrack-shell-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -59,6 +59,24 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       }).catch(() => caches.match('./index.html'));
+    })
+  );
+});
+
+// Web Push handler (shows real OS notification on Android & installed iOS PWA)
+self.addEventListener('push', (event) => {
+  let payload = { title: 'PropTrack Alert', body: 'Check your high-impact news and prop accounts.' };
+  try {
+    if (event.data) payload = { ...payload, ...event.data.json() };
+  } catch {
+    if (event.data) payload.body = event.data.text();
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: payload.tag || 'proptrack-alert'
     })
   );
 });

@@ -20,28 +20,29 @@ export const isCloudMode = () => Boolean(supabase);
 
 export async function getSessionUser() {
   if (!supabase) return null;
-  const { data } = await supabase.auth.getUser();
-  return data?.user || null;
+  const { data } = await supabase.auth.getSession();
+  return data?.session?.user || null;
+}
+
+export function onAuthChange(cb) {
+  if (!supabase) return;
+  supabase.auth.onAuthStateChange((event, session) => cb(event, session?.user || null));
 }
 
 export async function signInEmail(email, password) {
   const { data, error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
-  return data.user;
+  return { user: data.user, session: data.session };
 }
 
 export async function signUpEmail(email, password) {
-  const { data, error } = await supabase.auth.signUp({ email, password });
-  if (error) throw error;
-  return data.user;
-}
-
-export async function signInGoogle() {
-  const { error } = await supabase.auth.signInWithOAuth({
-    provider: 'google',
-    options: { redirectTo: window.location.origin + window.location.pathname }
+  const { data, error } = await supabase.auth.signUp({
+    email,
+    password,
+    options: { emailRedirectTo: window.location.origin + window.location.pathname }
   });
   if (error) throw error;
+  return { user: data.user, session: data.session };
 }
 
 export async function signOut() {
@@ -51,8 +52,8 @@ export async function signOut() {
 // -----------------------------------------------------------------------------
 // Field mappers (camelCase UI <-> snake_case PostgreSQL)
 // -----------------------------------------------------------------------------
-function toAccountRow(acc, userId) {
-  return {
+function toAccountRow(acc, userId, includeExtended = true) {
+  const base = {
     id: acc.id,
     user_id: userId,
     firm_id: acc.firmId,
@@ -101,6 +102,11 @@ function toAccountRow(acc, userId) {
     started_at: acc.startedAt || new Date().toISOString().slice(0, 10),
     updated_at: new Date().toISOString()
   };
+  if (includeExtended) {
+    base.account_model = acc.accountModel || (acc.phase === 'Instant' ? 'instant' : '2-step');
+    base.failed_at_phase = acc.failedAtPhase || '';
+  }
+  return base;
 }
 
 function fromAccountRow(r, ledgerByAcc) {
@@ -119,9 +125,11 @@ function fromAccountRow(r, ledgerByAcc) {
     equity: Number(r.equity),
     highWaterMark: Number(r.high_water_mark),
     dayStartBalance: Number(r.day_start_balance),
+    accountModel: r.account_model || (r.phase === 'Instant' ? 'instant' : '2-step'),
     phase: r.phase,
     status: r.status,
     breachReason: r.breach_reason || '',
+    failedAtPhase: r.failed_at_phase || '',
     profitTargetUsd: Number(r.profit_target_usd),
     dllUsd: Number(r.dll_usd),
     dllMode: r.dll_mode,
@@ -232,7 +240,9 @@ export async function loadAllData(user, todayStr) {
     dailyHighImpactNotif: Boolean(s.daily_high_impact_notif),
     dailyNotifTime: s.daily_notif_time,
     inactivityNotif: Boolean(s.inactivity_notif),
-    defaultNewsWindow: s.default_news_window
+    defaultNewsWindow: s.default_news_window,
+    traderName: s.trader_name || '',
+    traderSubtitle: s.trader_subtitle || ''
   } : createSeedData(todayStr).settings;
 
   const accounts = (accRes.data || []).map((r) => fromAccountRow(r, ledgerByAcc));
@@ -279,7 +289,7 @@ export function clearLocalSnapshot() {
 
 export async function saveSettings(user, settings) {
   if (!supabase || !user) return;
-  await supabase.from('user_settings').upsert({
+  const base = {
     user_id: user.id,
     theme: settings.theme,
     timezone: settings.timezone,
@@ -288,12 +298,28 @@ export async function saveSettings(user, settings) {
     inactivity_notif: settings.inactivityNotif,
     default_news_window: settings.defaultNewsWindow,
     updated_at: new Date().toISOString()
+  };
+  const { error } = await supabase.from('user_settings').upsert({
+    ...base,
+    trader_name: settings.traderName || '',
+    trader_subtitle: settings.traderSubtitle || ''
   });
+  if (error && /column/i.test(error.message || '')) {
+    const retry = await supabase.from('user_settings').upsert(base);
+    if (retry.error) throw retry.error;
+    return;
+  }
+  if (error) throw error;
 }
 
 export async function upsertAccount(user, acc) {
   if (!supabase || !user) return;
-  const { error } = await supabase.from('accounts').upsert(toAccountRow(acc, user.id));
+  const { error } = await supabase.from('accounts').upsert(toAccountRow(acc, user.id, true));
+  if (error && /column/i.test(error.message || '')) {
+    const retry = await supabase.from('accounts').upsert(toAccountRow(acc, user.id, false));
+    if (retry.error) throw retry.error;
+    return;
+  }
   if (error) throw error;
 }
 

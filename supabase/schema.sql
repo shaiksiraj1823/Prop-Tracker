@@ -16,6 +16,8 @@ create table if not exists public.user_settings (
   daily_notif_time text not null default '08:00',
   inactivity_notif boolean not null default true,
   default_news_window text not null default '±2 minutes',
+  trader_name text not null default '',
+  trader_subtitle text not null default '',
   updated_at timestamptz not null default now()
 );
 
@@ -52,9 +54,11 @@ create table if not exists public.accounts (
   equity numeric not null default 50000,
   high_water_mark numeric not null default 50000,
   day_start_balance numeric not null default 50000,
+  account_model text not null default '2-step',
   phase text not null default 'Phase 1',
   status text not null default 'Active' check (status in ('Active', 'Passed', 'Breached', 'Archived')),
   breach_reason text default '',
+  failed_at_phase text default '',
   profit_target_usd numeric not null default 0,
   dll_usd numeric not null default 0,
   dll_mode text default 'None',

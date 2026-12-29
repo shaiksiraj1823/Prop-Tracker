@@ -2,9 +2,9 @@ import {
   initSupabaseClient,
   isCloudMode,
   getSessionUser,
+  onAuthChange,
   signInEmail,
   signUpEmail,
-  signInGoogle,
   signOut,
   loadAllData,
   saveLocalSnapshot,
@@ -21,6 +21,8 @@ import { FIRM_DIRECTORY, TIMEZONES, createSeedData } from './firms.js';
 import { compressChartToWebP } from './imageUtils.js';
 
 const TODAY_ISO = new Date().toISOString().slice(0, 10);
+const CUSTOM_COLORS = ['#0d7a6e', '#0f172a', '#2563eb', '#dc2626', '#b45309', '#059669', '#0284c7', '#4f46e5'];
+const ACCOUNT_SIZES = [5000, 10000, 25000, 50000, 100000, 150000, 200000, 300000];
 
 let currentUser = null;
 let deferredInstallPrompt = null;
@@ -35,15 +37,18 @@ const ui = {
   journalTradesSubTab: 'overview',
   journalAccountFilter: 'All',
   journalStatusFilter: 'All',
+  journalMonth: TODAY_ISO.slice(0, 7), // YYYY-MM
   accountsSubTab: 'portfolio',
   accountsAssetFilter: 'All',
   directoryFilter: 'All',
   directorySearch: '',
-  authMode: 'signin' // signin | signup
+  authMode: 'signin', // signin | signup | confirm
+  authNotice: '',
+  authNoticeKind: '' // '' | 'error' | 'success'
 };
 
 let state = createSeedData(TODAY_ISO);
-let addAccDraft = { step: 1, type: 'Futures', firmId: 'topstep', editingId: null };
+let addAccDraft = { step: 1, type: 'Futures', firmId: 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null };
 let chartDraft = { beforeDataUrl: '', beforeBlob: null, beforeExt: 'webp', afterDataUrl: '', afterBlob: null, afterExt: 'webp' };
 
 // =============================================================================
@@ -219,8 +224,22 @@ function outcomeBadge(o) {
   return '';
 }
 
+function fmtCompactUsd(val, showSign = false) {
+  const n = Number(val) || 0;
+  const abs = Math.abs(n);
+  const sign = n < 0 ? '-' : (showSign && n > 0 ? '+' : '');
+  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(2).replace(/\.00$/, '')}K`;
+  return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+}
+
+function shiftMonthStr(ym, delta) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
 // =============================================================================
-// AUTH / LOGIN SCREEN
+// AUTH / LOGIN SCREEN (Email + Password with required Email Confirmation)
 // =============================================================================
 function renderAuthGate() {
   const gate = document.getElementById('authGate');
@@ -230,6 +249,7 @@ function renderAuthGate() {
 
   const configured = isSupabaseConfigured();
   const isSignup = ui.authMode === 'signup';
+  const isConfirm = ui.authMode === 'confirm';
 
   gate.innerHTML = `
     <div class="auth-card">
@@ -240,50 +260,98 @@ function renderAuthGate() {
           <div class="muted" style="font-size:12px;">Calendar · Journal · Prop Accounts</div>
         </div>
       </div>
-      <h1>${isSignup ? 'Create your account' : 'Welcome back'}</h1>
-      <p>${configured ? 'Sign in to sync your trades, chart screenshots, and prop accounts across devices.' : 'Supabase keys are not added yet — test in Local Preview mode or paste your keys in js/config.js.'}</p>
 
-      ${configured ? `
-        <form id="authForm" class="stack" style="margin-top:18px;gap:12px;">
-          <div class="field"><label>Email</label><input id="authEmail" type="email" required placeholder="trader@example.com" /></div>
-          <div class="field"><label>Password</label><input id="authPassword" type="password" required minlength="6" placeholder="••••••••" /></div>
-          <button type="submit" class="btn btn-primary btn-full">${isSignup ? 'Create Account' : 'Sign In'}</button>
+      ${!configured ? `
+        <h1>Local Preview</h1>
+        <p>Supabase keys are not added yet — test in Local Preview mode or paste your keys in js/config.js.</p>
+        <button id="enterLocalBtn" type="button" class="btn btn-primary btn-full" style="margin-top:16px;">Continue in Local Preview</button>
+      ` : isConfirm ? `
+        <h1>Confirm your email</h1>
+        <p>We sent a confirmation link to your email. Click that link first to activate your account, then come back here and sign in.</p>
+        ${ui.authNotice ? `<div class="auth-banner ${ui.authNoticeKind}">${esc(ui.authNotice)}</div>` : ''}
+        <button id="backToSignInBtn" type="button" class="btn btn-primary btn-full" style="margin-top:16px;">I confirmed — Go to Sign In</button>
+      ` : `
+        <h1>${isSignup ? 'Create your account' : 'Welcome back'}</h1>
+        <p>${isSignup ? 'Sign up with email. You will confirm your email once, then sign in with the same email &amp; password.' : 'Sign in to sync your trades, charts, and prop firm accounts.'}</p>
+        ${ui.authNotice ? `<div class="auth-banner ${ui.authNoticeKind}">${esc(ui.authNotice)}</div>` : ''}
+        <form id="authForm" class="stack" style="margin-top:16px;gap:12px;">
+          <div class="field"><label>Email</label><input id="authEmail" type="email" required autocomplete="email" placeholder="trader@example.com" /></div>
+          <div class="field"><label>Password</label><input id="authPassword" type="password" required minlength="6" autocomplete="${isSignup ? 'new-password' : 'current-password'}" placeholder="••••••••" /></div>
+          <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-full">${isSignup ? 'Create Account' : 'Sign In'}</button>
         </form>
-        <div class="divider"></div>
-        <button id="googleSignInBtn" type="button" class="btn btn-full" style="font-size:13px;">Continue with Google</button>
-        <div style="text-align:center;margin-top:14px;font-size:12px;" class="muted">
-          ${isSignup ? 'Already have an account?' : "Don't have an account?"}
+        <div style="text-align:center;margin-top:16px;font-size:12px;" class="muted">
+          ${isSignup ? 'Already confirmed your account?' : "Don't have an account?"}
           <button id="toggleAuthModeBtn" type="button" style="border:0;background:none;color:var(--accent-text);font-weight:700;cursor:pointer;">${isSignup ? 'Sign in' : 'Sign up'}</button>
         </div>
-      ` : `
-        <div class="alert alert-info" style="margin-top:16px;">
-          <span>Add <strong>SUPABASE_URL</strong> &amp; <strong>SUPABASE_ANON_KEY</strong> in <code>js/config.js</code> when ready to go live.</span>
-        </div>
-        <button id="enterLocalBtn" type="button" class="btn btn-primary btn-full" style="margin-top:14px;">Continue in Local Preview</button>
       `}
     </div>
   `;
 
-  if (configured) {
-    document.getElementById('toggleAuthModeBtn').onclick = () => { ui.authMode = isSignup ? 'signin' : 'signup'; renderAuthGate(); };
-    document.getElementById('googleSignInBtn').onclick = async () => {
-      try { await signInGoogle(); } catch (err) { toast(err.message); }
-    };
-    document.getElementById('authForm').onsubmit = async (e) => {
-      e.preventDefault();
-      const email = document.getElementById('authEmail').value.trim();
-      const pass = document.getElementById('authPassword').value;
-      try {
-        currentUser = isSignup ? await signUpEmail(email, pass) : await signInEmail(email, pass);
-        toast(isSignup ? 'Account created! Check email if confirmation is enabled.' : 'Signed in');
-        await enterApp();
-      } catch (err) {
-        toast(err.message || 'Authentication failed');
-      }
-    };
-  } else {
+  if (!configured) {
     document.getElementById('enterLocalBtn').onclick = async () => { await enterApp(); };
+    return;
   }
+
+  if (isConfirm) {
+    document.getElementById('backToSignInBtn').onclick = () => {
+      ui.authMode = 'signin';
+      ui.authNotice = 'Once you clicked the email link, sign in below with your email & password.';
+      ui.authNoticeKind = 'success';
+      renderAuthGate();
+    };
+    return;
+  }
+
+  document.getElementById('toggleAuthModeBtn').onclick = () => {
+    ui.authMode = isSignup ? 'signin' : 'signup';
+    ui.authNotice = '';
+    ui.authNoticeKind = '';
+    renderAuthGate();
+  };
+
+  document.getElementById('authForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('authSubmitBtn');
+    const email = document.getElementById('authEmail').value.trim();
+    const pass = document.getElementById('authPassword').value;
+    btn.disabled = true;
+    btn.textContent = isSignup ? 'Creating...' : 'Signing in...';
+
+    try {
+      if (isSignup) {
+        const res = await signUpEmail(email, pass);
+        if (!res.session) {
+          // Email confirmation required — do NOT enter app before confirmation!
+          ui.authMode = 'confirm';
+          ui.authNotice = `Confirmation email sent to ${email}. Open your inbox (check Spam/Promotions too), click the link, then sign in.`;
+          ui.authNoticeKind = 'success';
+          renderAuthGate();
+          return;
+        }
+        currentUser = res.user;
+        toast('Account created & signed in');
+        await enterApp();
+      } else {
+        const res = await signInEmail(email, pass);
+        currentUser = res.user;
+        ui.authNotice = '';
+        ui.authNoticeKind = '';
+        toast('Signed in');
+        await enterApp();
+      }
+    } catch (err) {
+      const msg = String(err.message || 'Authentication failed');
+      if (/email not confirmed/i.test(msg)) {
+        ui.authNotice = 'Your email is not confirmed yet. Open the confirmation email sent during sign-up, click the link, then try signing in again.';
+      } else if (/invalid login credentials/i.test(msg)) {
+        ui.authNotice = 'Incorrect email or password. If you just signed up, make sure you confirmed your email first.';
+      } else {
+        ui.authNotice = msg;
+      }
+      ui.authNoticeKind = 'error';
+      renderAuthGate();
+    }
+  };
 }
 
 async function enterApp() {
@@ -425,7 +493,7 @@ function renderJournal() {
   const selAcc = ui.journalAccountFilter !== 'All' && !['CFD', 'Futures'].includes(ui.journalAccountFilter) ? getAccount(ui.journalAccountFilter) : null;
 
   return `
-    <div class="narrow stack">
+    <div class="${ui.journalSubTab === 'today' ? '' : 'narrow '}stack">
       <div class="page-head">
         <div class="page-title-row">
           <div class="page-icon"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg></div>
@@ -458,13 +526,7 @@ function renderJournal() {
 }
 
 function renderJournalToday(trades) {
-  const todayTrades = trades.filter((t) => t.date === TODAY_ISO);
-  const w = todayTrades.filter((t) => t.outcome === 'Win').length;
-  const l = todayTrades.filter((t) => t.outcome === 'Loss').length;
-  const o = todayTrades.filter((t) => t.outcome === 'Open').length;
-  const firmsToday = [...new Set(todayTrades.map((t) => getAccount(t.accountId)?.firmName).filter(Boolean))];
-
-  const [yr, mo] = TODAY_ISO.split('-').map(Number);
+  const [yr, mo] = ui.journalMonth.split('-').map(Number);
   const firstDow = new Date(Date.UTC(yr, mo - 1, 1)).getUTCDay();
   const daysInMonth = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
   const monthLabel = new Date(Date.UTC(yr, mo - 1, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
@@ -482,6 +544,37 @@ function renderJournalToday(trades) {
     if (acc) d.firms[acc.short] = acc.color;
   });
 
+  // Compute monthly totals & week-by-week summary matching reference dashboard
+  let monthlyPnl = 0;
+  let tradingDaysCount = 0;
+  const totalPayoutsAll = state.accounts.reduce(
+    (sum, a) => sum + (a.ledger || []).filter((l) => l.kind === 'Payout').reduce((s, l) => s + Math.max(0, Number(l.net) || 0), 0),
+    0
+  );
+
+  const totalSlots = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+  const weekSummaries = [];
+  for (let wIdx = 0; wIdx < totalSlots / 7; wIdx++) {
+    let wPnl = 0;
+    let wDays = 0;
+    for (let col = 0; col < 7; col++) {
+      const slot = wIdx * 7 + col;
+      const dayNum = slot - firstDow + 1;
+      if (dayNum < 1 || dayNum > daysInMonth) continue;
+      const dStr = `${yr}-${String(mo).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
+      const info = byDay[dStr];
+      if (info) {
+        wPnl += info.pnl;
+        monthlyPnl += info.pnl;
+        if (info.w + info.l > 0 || info.pnl !== 0) {
+          wDays++;
+          tradingDaysCount++;
+        }
+      }
+    }
+    weekSummaries.push({ label: `Week ${wIdx + 1}`, pnl: wPnl, days: wDays });
+  }
+
   const blanks = Array.from({ length: firstDow }, () => `<div class="cal-cell blank"></div>`);
   const cells = Array.from({ length: daysInMonth }, (_, i) => {
     const num = i + 1;
@@ -491,28 +584,60 @@ function renderJournalToday(trades) {
     const tags = info ? Object.entries(info.firms).slice(0, 3).map(([sh, c]) => `<span class="firm-tag" style="background:${c}">${esc(sh)}</span>`).join('') : '';
     return `<button type="button" class="cal-cell ${cls}" data-day-open="${dStr}">
       <div class="between" style="width:100%;"><span class="num" style="font-size:11px;font-weight:700;">${num}</span>${info ? `<span class="muted num" style="font-size:10px;font-weight:700;">${info.count}</span>` : ''}</div>
-      ${info ? `<div><div class="num ${info.pnl > 0 ? 'pos' : info.pnl < 0 ? 'neg' : ''}" style="font-size:10px;font-weight:700;">${info.pnl !== 0 ? fmtUsd(info.pnl, true) : `${info.o} open`}</div><div class="muted num" style="font-size:9px;">${info.w}W·${info.l}L${info.o ? `·${info.o}O` : ''}</div><div class="row" style="gap:2px;margin-top:2px;">${tags}</div></div>` : ''}
+      ${info ? `<div><div class="num ${info.pnl > 0 ? 'pos' : info.pnl < 0 ? 'neg' : ''}" style="font-size:11px;font-weight:800;">${info.pnl !== 0 ? fmtCompactUsd(info.pnl, true) : `${info.o} open`}</div><div class="muted num" style="font-size:9px;">${info.w}W·${info.l}L${info.o ? `·${info.o}O` : ''}</div><div class="row" style="gap:2px;margin-top:2px;">${tags}</div></div>` : ''}
     </button>`;
   });
 
-  return `
-    <div class="card between">
-      <div>
-        <div class="kpi-label">Today (${TODAY_ISO})</div>
-        <div style="font-size:16px;font-weight:700;margin-top:2px;">${todayTrades.length ? `${w}W · ${l}L${o ? ` · ${o} In Trade` : ''}` : 'No activity'}</div>
-        ${firmsToday.length ? `<div class="muted" style="font-size:12px;">Firms: ${esc(firmsToday.join(', '))}</div>` : ''}
-      </div>
-      <div style="text-align:right;"><div class="kpi-label">Trades</div><div class="kpi-val num">${todayTrades.length}</div></div>
-    </div>
+  const nameRaw = (state.settings?.traderName || '').trim() || 'PROP TRACKER';
+  const nameParts = nameRaw.split(' ');
+  const firstWord = nameParts.shift();
+  const restWords = nameParts.join(' ');
+  const subtitle = (state.settings?.traderSubtitle || '').trim() || 'CFD & FUTURES TRADER';
 
-    <div class="card stack">
-      <div>
-        <div style="font-weight:700;font-size:14px;">Results Calendar — ${monthLabel}</div>
-        <div class="muted" style="font-size:12px;">Tap any day to see trades, Win/Loss/In-Trade count, and which prop firm was traded.</div>
+  return `
+    <div class="dash-board">
+      <div class="dash-hero">
+        <div class="dash-hero-title">${esc(firstWord)}${restWords ? ` <span>${esc(restWords)}</span>` : ''}</div>
+        <div class="dash-hero-sub">${esc(subtitle)}</div>
       </div>
-      <div class="cal-grid">
-        ${['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
-        ${blanks.concat(cells).join('')}
+
+      <div class="dash-cal-layout">
+        <div class="dash-cal-box">
+          <div class="dash-month-nav">
+            <button type="button" id="jPrevMonth" class="icon-btn" aria-label="Previous month">‹</button>
+            <div class="dash-month-title">${monthLabel}</div>
+            <button type="button" id="jNextMonth" class="icon-btn" aria-label="Next month">›</button>
+          </div>
+          <div class="cal-grid">
+            ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-head">${d}</div>`).join('')}
+            ${blanks.concat(cells).join('')}
+          </div>
+        </div>
+
+        <div class="week-list">
+          ${weekSummaries.map((w) => `
+            <div class="week-card">
+              <span class="week-label">${w.label}</span>
+              <span class="week-pnl num ${w.pnl > 0 ? 'pos' : w.pnl < 0 ? 'neg' : ''}">${w.pnl === 0 ? '$0' : fmtCompactUsd(w.pnl, true)}</span>
+              <span class="week-days num">${w.days} day${w.days === 1 ? '' : 's'}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="dash-kpi-bar">
+        <div class="dash-kpi-primary">
+          <div class="dk-label">Monthly P&amp;L</div>
+          <div class="dk-val num">${monthlyPnl === 0 ? '$0' : fmtCompactUsd(monthlyPnl, true)}</div>
+        </div>
+        <div class="dash-kpi-cell">
+          <div class="dk-label">Trading Days</div>
+          <div class="dk-val num">${tradingDaysCount}</div>
+        </div>
+        <div class="dash-kpi-cell">
+          <div class="dk-label">Total Prop Firm Payouts</div>
+          <div class="dk-val num">${fmtUsd(totalPayoutsAll)}</div>
+        </div>
       </div>
     </div>
   `;
@@ -604,35 +729,62 @@ function renderAccounts() {
 
 function renderAccountsPortfolio() {
   const list = ui.accountsAssetFilter === 'All' ? state.accounts : state.accounts.filter((a) => a.type === ui.accountsAssetFilter);
-  const fundedCap = list.filter((a) => a.status === 'Active' && a.phase === 'Funded').reduce((s, a) => s + a.size, 0);
-  const evalCap = list.filter((a) => a.status === 'Active' && a.phase !== 'Funded').reduce((s, a) => s + a.size, 0);
+  const fundedCap = list.filter((a) => a.status === 'Active' && (a.phase === 'Funded' || a.phase === 'Instant' || a.phase === 'Live')).reduce((s, a) => s + a.size, 0);
+  const evalCap = list.filter((a) => a.status === 'Active' && (a.phase === 'Phase 1' || a.phase === 'Phase 2' || a.phase === 'Eval')).reduce((s, a) => s + a.size, 0);
   const inactiveN = list.filter((a) => getAccountMetrics(a).isInactiveBreachRisk).length;
   const tot = list.reduce((s, a) => { const m = getAccountMetrics(a); s.p += m.totalPayouts; s.f += m.totalFees; return s; }, { p: 0, f: 0 });
 
+  // Phase Funnel & Failed-at-Phase counts
+  const normPhase = (p) => (p === 'Eval' ? 'Phase 1' : p === 'Live' ? 'Funded' : p);
+  const phases = ['Phase 1', 'Phase 2', 'Funded', 'Instant'];
+  const funnel = phases.map((ph) => {
+    const active = list.filter((a) => a.status === 'Active' && normPhase(a.phase) === ph).length;
+    const failed = list.filter((a) => a.status === 'Breached' && normPhase(a.failedAtPhase || a.phase) === ph).length;
+    return { ph, active, failed };
+  });
+
   return `
     ${inactiveN > 0 && state.settings.inactivityNotif ? `<div class="alert"><strong class="neg">${inactiveN} account${inactiveN > 1 ? 's' : ''} hit the 30-day inactivity rule — place a trade to avoid breach.</strong><button type="button" class="btn btn-sm btn-danger" id="openAlertsInline">View alerts</button></div>` : ''}
+
     <div class="grid-4">
-      <div class="card"><div class="kpi-label">Funded Capital</div><div class="kpi-val num">${fmtUsd(fundedCap)}</div></div>
-      <div class="card"><div class="kpi-label">Eval / Challenge</div><div class="kpi-val num">${fmtUsd(evalCap)}</div></div>
+      <div class="card"><div class="kpi-label">Funded / Instant Capital</div><div class="kpi-val num">${fmtUsd(fundedCap)}</div></div>
+      <div class="card"><div class="kpi-label">Phase 1 / 2 Capital</div><div class="kpi-val num">${fmtUsd(evalCap)}</div></div>
       <div class="card"><div class="kpi-label">Net Cash (Real $)</div><div class="kpi-val num ${(tot.p - tot.f) >= 0 ? 'pos' : 'neg'}">${fmtUsd(tot.p - tot.f, true)}</div></div>
       <div class="card"><div class="kpi-label">Inactivity Alerts</div><div class="kpi-val num ${inactiveN ? 'neg' : 'pos'}">${inactiveN}</div></div>
+    </div>
+
+    <div class="card stack" style="gap:10px;">
+      <div class="between">
+        <strong style="font-size:13px;">Phase Tracker &amp; Failure Breakdown</strong>
+        <span class="muted" style="font-size:11px;">Phase 1 → Phase 2 → Funded · Instant</span>
+      </div>
+      <div class="phase-funnel">
+        ${funnel.map((f) => `
+          <div class="phase-box">
+            <div class="phase-box-title">${f.ph}</div>
+            <div class="phase-box-active num">${f.active} <span class="muted" style="font-size:11px;font-weight:600;">active</span></div>
+            <div class="${f.failed > 0 ? 'phase-box-fail' : 'phase-box-ok'} num">${f.failed} failed at ${f.ph}</div>
+          </div>
+        `).join('')}
+      </div>
     </div>
 
     ${list.length === 0 ? `<div class="empty">No accounts tracked yet. Tap <strong>+ Add Account</strong> or pick a firm from <strong>Firms Directory</strong>.</div>` : `
       <div class="grid-2 md-stack">
         ${list.map((acc) => {
           const m = getAccountMetrics(acc);
+          const modelLbl = acc.accountModel === 'instant' ? 'Instant' : acc.accountModel === '1-step' ? '1-Step' : '2-Step';
           return `<div class="card clickable stack ${m.isInactiveBreachRisk ? 'danger-outline' : ''}" style="gap:12px;" data-open-acc="${acc.id}">
             <div class="between" style="align-items:flex-start;">
               <div class="row" style="flex-wrap:nowrap;">
                 <div class="avatar" style="background:${acc.color}">${esc(acc.short)}</div>
                 <div>
-                  <div class="row" style="gap:6px;"><strong>${esc(acc.firmName)}</strong><span class="badge ${acc.type === 'Futures' ? 'badge-fut' : 'badge-cfd'}">${acc.type}</span></div>
+                  <div class="row" style="gap:6px;"><strong>${esc(acc.firmName)}</strong><span class="badge ${acc.type === 'Futures' ? 'badge-fut' : 'badge-cfd'}">${acc.type}</span><span class="badge">${modelLbl}</span></div>
                   <div class="muted" style="font-size:12px;">${esc(acc.nickname)} · ${esc(acc.platform)}</div>
                 </div>
               </div>
               <div style="text-align:right;display:flex;flex-direction:column;gap:4px;align-items:flex-end;">
-                <span class="badge">${esc(acc.phase)}</span>
+                <span class="badge">${acc.status === 'Breached' && acc.failedAtPhase ? `Failed · ${esc(acc.failedAtPhase)}` : esc(acc.phase)}</span>
                 <span class="badge ${m.healthCls}">${m.health}</span>
               </div>
             </div>
@@ -659,7 +811,7 @@ function renderAccountsPortfolio() {
 function buildDirectoryRows() {
   const q = ui.directorySearch.toLowerCase();
   const rows = FIRM_DIRECTORY.filter((f) => (ui.directoryFilter === 'All' || f.type === ui.directoryFilter) && (!q || `${f.name} ${f.platforms.join(' ')}`.toLowerCase().includes(q)));
-  if (!rows.length) return `<tr><td colspan="7" style="text-align:center;padding:24px;" class="muted">No firms match.</td></tr>`;
+  if (!rows.length) return `<tr><td colspan="7" style="text-align:center;padding:24px;" class="muted">No preset firms match — click <strong>+ Custom Prop Firm</strong> above to add any firm.</td></tr>`;
   return rows.map((f) => `
     <tr>
       <td><div class="row" style="flex-wrap:nowrap;"><div class="avatar" style="width:30px;height:30px;font-size:11px;background:${f.color}">${f.short}</div><div><strong>${esc(f.name)}</strong><div class="muted" style="font-size:11px;">${f.country} · ${f.years}</div></div></div></td>
@@ -677,8 +829,11 @@ function renderDirectory() {
   return `
     <div class="stack">
       <div class="between">
-        <input id="dirSearchInput" value="${esc(ui.directorySearch)}" placeholder="Search firm or platform..." style="max-width:300px;border-radius:999px;" />
-        <div class="seg seg-soft">${['All', 'CFD', 'Futures'].map((t) => `<button type="button" class="${ui.directoryFilter === t ? 'active' : ''}" data-dir-type="${t}">${t}</button>`).join('')}</div>
+        <input id="dirSearchInput" value="${esc(ui.directorySearch)}" placeholder="Search firm or platform..." style="max-width:280px;border-radius:999px;" />
+        <div class="row">
+          <div class="seg seg-soft">${['All', 'CFD', 'Futures'].map((t) => `<button type="button" class="${ui.directoryFilter === t ? 'active' : ''}" data-dir-type="${t}">${t}</button>`).join('')}</div>
+          <button type="button" id="dirAddCustomBtn" class="btn btn-primary btn-sm">+ Custom Firm</button>
+        </div>
       </div>
       <div class="card" style="padding:0;overflow:hidden;">
         <div class="table-wrap">
@@ -718,12 +873,15 @@ function renderPayouts() {
 // =============================================================================
 function renderSettings() {
   const curTheme = state.settings.theme || 'system';
+  const notifSupported = typeof Notification !== 'undefined';
+  const notifPerm = notifSupported ? Notification.permission : 'unsupported';
+
   return `
     <div class="narrow stack">
       <div class="page-head">
         <div class="page-title-row">
           <div class="page-icon"><svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></div>
-          <div><h1>Settings</h1><p>Theme, timezone, alerts &amp; app install</p></div>
+          <div><h1>Settings</h1><p>Theme, dashboard title, timezone &amp; phone alerts</p></div>
         </div>
       </div>
 
@@ -731,6 +889,14 @@ function renderSettings() {
         <div><strong>Theme</strong><div class="muted" style="font-size:12px;">Light, Dark, or follow system automatically</div></div>
         <div class="seg">
           ${[['light', 'Light'], ['dark', 'Dark'], ['system', 'System']].map(([id, lbl]) => `<button type="button" class="${curTheme === id ? 'active' : ''}" data-set-theme="${id}">${lbl}</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="card stack">
+        <div><strong>Dashboard Title</strong><div class="muted" style="font-size:12px;">Displayed at the top of your monthly P&amp;L calendar</div></div>
+        <div class="grid-2">
+          <div class="field"><label>Trader Name</label><input id="traderNameInput" value="${esc(state.settings.traderName || '')}" placeholder="e.g. TRADER SIRAJ" /></div>
+          <div class="field"><label>Subtitle</label><input id="traderSubInput" value="${esc(state.settings.traderSubtitle || '')}" placeholder="e.g. FUTURES & CFD TRADER | $NQ" /></div>
         </div>
       </div>
 
@@ -755,6 +921,17 @@ function renderSettings() {
           <div><strong>30-Day Inactivity Rule Alerts</strong><div class="muted" style="font-size:12px;">Reminds you to trade before an account goes inactive</div></div>
           ${toggleMarkup(state.settings.inactivityNotif, 'id="setInactToggle"')}
         </div>
+        <div class="divider" style="margin:0;"></div>
+        <div class="between">
+          <div>
+            <strong>Phone / Browser Notifications (${esc(notifPerm)})</strong>
+            <div class="muted" style="font-size:12px;">Android Chrome: tap Enable. iPhone: install to Home Screen first, then Enable.</div>
+          </div>
+          <div class="row">
+            <button type="button" id="enablePushBtn" class="btn btn-sm btn-soft">${notifPerm === 'granted' ? 'Enabled ✓' : 'Enable Alerts'}</button>
+            <button type="button" id="testPushBtn" class="btn btn-sm">Test</button>
+          </div>
+        </div>
       </div>
 
       <div class="card between">
@@ -768,7 +945,7 @@ function renderSettings() {
       <div class="card between">
         <div>
           <strong>Account &amp; Storage</strong>
-          <div class="muted" style="font-size:12px;">${currentUser ? `Signed in as ${esc(currentUser.email)}` : 'Running in Local Preview mode (add keys in js/config.js for cloud sync).'}</div>
+          <div class="muted" style="font-size:12px;">${currentUser ? `Signed in as ${esc(currentUser.email)}` : 'Running in Local Preview mode.'}</div>
         </div>
         <div class="row">
           <button type="button" id="exportJsonBtn" class="btn btn-sm">Export JSON</button>
@@ -805,6 +982,8 @@ function bindPageEvents() {
     document.querySelectorAll('[data-j-sub]').forEach((b) => { b.onclick = () => { ui.journalSubTab = b.dataset.jSub; render(); }; });
     document.querySelectorAll('[data-j-st]').forEach((b) => { b.onclick = () => { ui.journalStatusFilter = b.dataset.jSt; render(); }; });
     document.getElementById('logTradeBtn').onclick = () => openLogTradeChoice();
+    const pm = document.getElementById('jPrevMonth'); if (pm) pm.onclick = () => { ui.journalMonth = shiftMonthStr(ui.journalMonth, -1); render(); };
+    const nm = document.getElementById('jNextMonth'); if (nm) nm.onclick = () => { ui.journalMonth = shiftMonthStr(ui.journalMonth, 1); render(); };
     document.querySelectorAll('[data-day-open]').forEach((b) => { b.onclick = () => openDayModal(b.dataset.dayOpen); });
     document.querySelectorAll('[data-edit-trade]').forEach((b) => { b.onclick = () => openEditTrade(b.dataset.editTrade); });
   } else if (ui.activeTab === 'accounts') {
@@ -815,6 +994,8 @@ function bindPageEvents() {
     const ia = document.getElementById('openAlertsInline'); if (ia) ia.onclick = () => openNotificationsModal();
     const di = document.getElementById('dirSearchInput');
     if (di) di.oninput = (e) => { ui.directorySearch = e.target.value; document.getElementById('dirTbody').innerHTML = buildDirectoryRows(); bindDirectoryButtons(); };
+    const dc = document.getElementById('dirAddCustomBtn');
+    if (dc) dc.onclick = () => openAddAccountModal('__custom__');
     document.querySelectorAll('[data-dir-type]').forEach((b) => { b.onclick = () => { ui.directoryFilter = b.dataset.dirType; render(); }; });
     bindDirectoryButtons();
     const al = document.getElementById('addLedgerBtn'); if (al) al.onclick = () => openLedgerModal();
@@ -822,10 +1003,31 @@ function bindPageEvents() {
     document.querySelectorAll('[data-set-theme]').forEach((b) => {
       b.onclick = async () => { state.settings.theme = b.dataset.setTheme; applyTheme(); await persistSettings(); render(); toast(`Theme: ${b.dataset.setTheme}`); };
     });
+    document.getElementById('traderNameInput').onchange = async (e) => { state.settings.traderName = e.target.value.trim(); await persistSettings(); toast('Dashboard title saved'); };
+    document.getElementById('traderSubInput').onchange = async (e) => { state.settings.traderSubtitle = e.target.value.trim(); await persistSettings(); toast('Subtitle saved'); };
     document.getElementById('tzSelect').onchange = async (e) => { state.settings.timezone = e.target.value; await persistSettings(); render(); toast('Timezone saved'); };
     document.getElementById('setHighToggle').onclick = async () => { state.settings.dailyHighImpactNotif = !state.settings.dailyHighImpactNotif; await persistSettings(); render(); toast('News alert updated'); };
     document.getElementById('setNotifTime').onchange = async (e) => { state.settings.dailyNotifTime = e.target.value; await persistSettings(); toast('Alert time saved'); };
     document.getElementById('setInactToggle').onclick = async () => { state.settings.inactivityNotif = !state.settings.inactivityNotif; await persistSettings(); render(); toast('Inactivity alert updated'); };
+    document.getElementById('enablePushBtn').onclick = async () => {
+      if (typeof Notification === 'undefined') { toast('Browser notifications not supported on this view'); return; }
+      const perm = await Notification.requestPermission();
+      render();
+      toast(perm === 'granted' ? 'Phone/Browser notifications enabled!' : `Notification permission: ${perm}`);
+    };
+    document.getElementById('testPushBtn').onclick = async () => {
+      if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+        toast('Tap Enable Alerts first');
+        return;
+      }
+      const list = getNotifications();
+      const title = list[0]?.title || 'PropTrack Alert';
+      const body = list[0]?.body || 'High-impact news & inactivity notifications are working!';
+      const reg = await navigator.serviceWorker?.getRegistration();
+      if (reg && reg.showNotification) await reg.showNotification(title, { body, icon: './icons/icon-192.png' });
+      else new Notification(title, { body, icon: './icons/icon-192.png' });
+      toast('Test notification sent');
+    };
     document.getElementById('installPwaBtn').onclick = async () => {
       if (deferredInstallPrompt) {
         deferredInstallPrompt.prompt();
@@ -842,7 +1044,7 @@ function bindPageEvents() {
       toast('Backup exported');
     };
     const so = document.getElementById('signOutBtn');
-    if (so) so.onclick = async () => { await signOut(); currentUser = null; renderAuthGate(); };
+    if (so) so.onclick = async () => { await signOut(); currentUser = null; ui.authMode = 'signin'; ui.authNotice = ''; renderAuthGate(); };
     const rl = document.getElementById('resetLocalBtn');
     if (rl) rl.onclick = () => { clearLocalSnapshot(); state = createSeedData(TODAY_ISO); applyTheme(); render(); toast('Demo reset'); };
   }
@@ -1093,50 +1295,165 @@ function openAccountDetailModal(id) {
   const acc = getAccount(id); if (!acc) return;
   const m = getAccountMetrics(acc);
   const isF = acc.type === 'Futures';
+  const model = acc.accountModel || (acc.phase === 'Instant' ? 'instant' : '2-step');
+  const nextPhase = acc.status !== 'Active' ? null
+    : model === 'instant' ? null
+    : (acc.phase === 'Phase 1' || acc.phase === 'Eval') ? (model === '1-step' ? 'Funded' : 'Phase 2')
+    : acc.phase === 'Phase 2' ? 'Funded'
+    : null;
+
   openModal(`
     <div class="modal-sheet modal-wide stack">
       <div class="between">
-        <div class="row"><div class="avatar" style="background:${acc.color}">${esc(acc.short)}</div><div><strong style="font-size:16px;">${esc(acc.firmName)} — ${esc(acc.nickname)}</strong><div class="muted" style="font-size:12px;">${acc.type} · ${esc(acc.platform)} · ${fmtUsd(acc.size)}</div></div></div>
+        <div class="row"><div class="avatar" style="background:${acc.color}">${esc(acc.short)}</div><div><strong style="font-size:16px;">${esc(acc.firmName)} — ${esc(acc.nickname)}</strong><div class="muted" style="font-size:12px;">${acc.type} · ${model === 'instant' ? 'Instant' : model === '1-step' ? '1-Step' : '2-Step'} · ${esc(acc.platform)} · ${fmtUsd(acc.size)}</div></div></div>
         <button type="button" class="icon-btn" data-close-modal>×</button>
       </div>
+      ${acc.status === 'Breached' ? `<div class="alert"><span><strong>Failed at ${esc(acc.failedAtPhase || acc.phase)}</strong>${acc.breachReason ? ` — ${esc(acc.breachReason)}` : ''}</span><button type="button" id="detReactivate" class="btn btn-sm">Reactivate</button></div>` : ''}
       ${m.isInactiveBreachRisk ? `<div class="alert"><span><strong>30-Day Inactivity Alert:</strong> Not traded for ${m.daysInactive} days (limit ${acc.inactivityDays || 30}d). Please place a trade.</span></div>` : ''}
       <div class="grid-3">
+        <div class="card" style="padding:12px;"><div class="kpi-label">Phase / Status</div><strong>${esc(acc.status === 'Breached' ? `Failed (${acc.failedAtPhase || acc.phase})` : acc.phase)}</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">Balance</div><strong class="num">${fmtUsd(acc.balance)}</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">${esc(acc.ddMode)} DD</div><strong class="num">${fmtUsd(m.ddRemaining)} left</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">Consistency Rule</div><strong class="num">${acc.consistencyPct > 0 ? `${m.currentConsistency.toFixed(0)}% / ${acc.consistencyPct}%` : 'None'}</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">Inactivity</div><strong class="num ${m.isInactiveBreachRisk ? 'neg' : ''}">${m.daysInactive} / ${acc.inactivityDays || 30}d</strong></div>
-        <div class="card" style="padding:12px;"><div class="kpi-label">Daily Loss Limit</div><strong class="num">${acc.dllUsd > 0 ? fmtUsd(m.dllRemaining) : 'None'}</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">${isF ? 'Max Contracts' : 'News Rule'}</div><strong>${esc(isF ? (acc.maxContracts || '—') : acc.newsRule)}</strong></div>
       </div>
       <div class="row">
         <button type="button" id="detAddTrade" class="btn btn-primary">+ Add Journal Trade</button>
+        ${nextPhase ? `<button type="button" id="detPassPhase" class="btn btn-soft">Pass ${esc(acc.phase)} → ${nextPhase}</button>` : ''}
         <button type="button" id="detEditAcc" class="btn">Edit Account &amp; Rules</button>
-        <button type="button" id="detLedger" class="btn btn-soft">Record Payout / Fee</button>
+        <button type="button" id="detLedger" class="btn">Payout / Fee</button>
+        ${acc.status === 'Active' ? `<button type="button" id="detFailAcc" class="btn btn-danger" style="margin-left:auto;">Mark Failed</button>` : ''}
       </div>
     </div>
   `);
   document.getElementById('detAddTrade').onclick = () => openLogTradeChoice(acc.id);
   document.getElementById('detEditAcc').onclick = () => openEditAccountModal(acc.id);
   document.getElementById('detLedger').onclick = () => openLedgerModal(acc.id);
+
+  const passBtn = document.getElementById('detPassPhase');
+  if (passBtn && nextPhase) {
+    passBtn.onclick = async () => {
+      acc.phase = nextPhase;
+      acc.balance = acc.size; acc.equity = acc.size; acc.highWaterMark = acc.size; acc.dayStartBalance = acc.size;
+      if (nextPhase === 'Funded') acc.profitTargetUsd = 0;
+      try {
+        saveLocalSnapshot(state);
+        await upsertAccount(currentUser, acc);
+        closeModal(); render();
+        toast(`${acc.nickname} moved to ${nextPhase}`);
+      } catch (err) { toast(err.message); }
+    };
+  }
+
+  const failBtn = document.getElementById('detFailAcc');
+  if (failBtn) {
+    failBtn.onclick = () => openMarkFailedModal(acc.id);
+  }
+
+  const reBtn = document.getElementById('detReactivate');
+  if (reBtn) {
+    reBtn.onclick = async () => {
+      acc.status = 'Active';
+      acc.failedAtPhase = '';
+      acc.breachReason = '';
+      acc.balance = acc.size; acc.equity = acc.size; acc.highWaterMark = acc.size; acc.dayStartBalance = acc.size;
+      try {
+        saveLocalSnapshot(state);
+        await upsertAccount(currentUser, acc);
+        closeModal(); render();
+        toast(`${acc.nickname} reactivated`);
+      } catch (err) { toast(err.message); }
+    };
+  }
+}
+
+function openMarkFailedModal(accId) {
+  const acc = getAccount(accId); if (!acc) return;
+  openModal(`
+    <div class="modal-sheet stack" style="max-width:420px;">
+      <div class="between"><strong>Mark Failed — ${esc(acc.nickname)}</strong><button type="button" class="icon-btn" data-close-modal>×</button></div>
+      <form id="failForm" class="stack" style="gap:12px;">
+        <div class="field"><label>Failed at Phase</label>
+          <select name="failedAtPhase">
+            ${['Phase 1', 'Phase 2', 'Funded', 'Instant'].map((p) => `<option ${((acc.phase === 'Eval' ? 'Phase 1' : acc.phase) === p) ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Reason</label>
+          <select name="reason">
+            <option>Daily Loss Limit</option>
+            <option>Max / Trailing Drawdown</option>
+            <option>Consistency Rule</option>
+            <option>News Trading Violation</option>
+            <option>30-Day Inactivity</option>
+            <option>Other</option>
+          </select>
+        </div>
+        <div class="row" style="justify-content:flex-end;">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" class="btn btn-danger">Confirm Failed</button>
+        </div>
+      </form>
+    </div>
+  `);
+  document.getElementById('failForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    acc.status = 'Breached';
+    acc.failedAtPhase = fd.get('failedAtPhase');
+    acc.breachReason = fd.get('reason');
+    try {
+      saveLocalSnapshot(state);
+      await upsertAccount(currentUser, acc);
+      closeModal(); render();
+      toast(`Marked failed at ${acc.failedAtPhase}`);
+    } catch (err) { toast(err.message); }
+  };
 }
 
 function openAddAccountModal(preFirmId = null) {
+  if (preFirmId === '__custom__') {
+    addAccDraft = { step: 2, type: ui.accountsAssetFilter === 'CFD' ? 'CFD' : 'Futures', firmId: '__custom__', isCustom: true, customColor: '#0d7a6e', editingId: null };
+    renderAddEditModal();
+    return;
+  }
   const f = preFirmId ? FIRM_DIRECTORY.find((x) => x.id === preFirmId) : null;
-  addAccDraft = { step: preFirmId ? 2 : 1, type: f ? f.type : 'Futures', firmId: preFirmId || 'topstep', editingId: null };
+  addAccDraft = { step: preFirmId ? 2 : 1, type: f ? f.type : 'Futures', firmId: preFirmId || 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null };
   renderAddEditModal();
 }
 
 function openEditAccountModal(accId) {
   const acc = getAccount(accId); if (!acc) return;
-  addAccDraft = { step: 2, type: acc.type, firmId: acc.firmId, editingId: accId };
+  const isCustom = !FIRM_DIRECTORY.some((f) => f.id === acc.firmId);
+  addAccDraft = { step: 2, type: acc.type, firmId: acc.firmId, isCustom, customColor: acc.color || '#0d7a6e', editingId: accId };
   renderAddEditModal();
 }
 
 function renderAddEditModal() {
   const d = addAccDraft;
   const existing = d.editingId ? getAccount(d.editingId) : null;
-  const firm = FIRM_DIRECTORY.find((f) => f.id === d.firmId) || FIRM_DIRECTORY[0];
-  const isF = (existing ? existing.type : firm.type) === 'Futures';
+  const isCustom = Boolean(d.isCustom || (existing && !FIRM_DIRECTORY.some((f) => f.id === existing.firmId)));
+  const preset = FIRM_DIRECTORY.find((f) => f.id === d.firmId) || FIRM_DIRECTORY[0];
+  const firm = isCustom
+    ? {
+        id: existing?.firmId || `custom_${Date.now()}`,
+        name: existing?.firmName || '',
+        short: existing?.short || 'CF',
+        color: d.customColor || existing?.color || '#0d7a6e',
+        type: existing?.type || d.type,
+        platforms: ['MT5', 'cTrader', 'Match-Trader', 'TradeLocker', 'Tradovate', 'ProjectX', 'NinjaTrader', 'TradingView'],
+        defaultSize: existing?.size || 50000,
+        defaultTarget: 8, defaultDll: 5, defaultMaxDd: 10,
+        defaultTargetUsd: 3000, defaultDllUsd: 1000, defaultMaxDdUsd: 2000,
+        ddMode: d.type === 'Futures' ? 'EOD Trailing' : 'Static',
+        dllMode: d.type === 'Futures' ? 'Soft Lock' : 'Balance',
+        consistencyPct: 0, inactivityDays: 30, minDays: 0,
+        newsRule: 'Allowed', weekendRule: d.type === 'Futures' ? 'No (Intraday)' : 'Yes',
+        defaultSplit: 80, payoutFreq: '14 days'
+      }
+    : preset;
+
+  const isF = (existing ? existing.type : d.type) === 'Futures';
 
   if (d.step === 1 && !existing) {
     const list = FIRM_DIRECTORY.filter((f) => f.type === d.type);
@@ -1144,37 +1461,90 @@ function renderAddEditModal() {
       <div class="modal-sheet stack">
         <div class="between"><strong>Add Prop Firm Account (Step 1/2)</strong><button type="button" class="icon-btn" data-close-modal>×</button></div>
         <div class="grid-2">${['CFD', 'Futures'].map((t) => `<button type="button" class="btn ${d.type === t ? 'btn-primary' : ''}" data-pick-type="${t}">${t}</button>`).join('')}</div>
-        <div class="grid-2" style="max-height:260px;overflow-y:auto;">
-          ${list.map((f) => `<button type="button" class="card clickable row ${d.firmId === f.id ? 'danger-outline' : ''}" style="padding:10px;text-align:left;${d.firmId === f.id ? 'border-color:var(--accent-text);' : ''}" data-pick-firm="${f.id}"><div class="avatar" style="width:30px;height:30px;font-size:11px;background:${f.color}">${f.short}</div><div><div style="font-weight:700;font-size:12px;">${esc(f.name)}</div><div class="muted" style="font-size:11px;">${f.ddMode}</div></div></button>`).join('')}
+        <button type="button" id="pickCustomFirm" class="card clickable between" style="width:100%;padding:11px 14px;border-style:dashed;${d.isCustom ? 'border-color:var(--accent-text);background:var(--accent-soft);' : ''}">
+          <div class="row"><div class="avatar" style="width:30px;height:30px;font-size:16px;background:var(--accent);">+</div><div style="text-align:left;"><div style="font-weight:700;font-size:13px;">Custom Prop Firm</div><div class="muted" style="font-size:11px;">Add any firm not listed below (same options &amp; rules)</div></div></div>
+          <span>→</span>
+        </button>
+        <div class="grid-2" style="max-height:240px;overflow-y:auto;">
+          ${list.map((f) => `<button type="button" class="card clickable row" style="padding:10px;text-align:left;${!d.isCustom && d.firmId === f.id ? 'border-color:var(--accent-text);' : ''}" data-pick-firm="${f.id}"><div class="avatar" style="width:30px;height:30px;font-size:11px;background:${f.color}">${f.short}</div><div><div style="font-weight:700;font-size:12px;">${esc(f.name)}</div><div class="muted" style="font-size:11px;">${f.ddMode}</div></div></button>`).join('')}
         </div>
         <div class="row" style="justify-content:flex-end;"><button type="button" class="btn" data-close-modal>Cancel</button><button type="button" id="nextAccStep" class="btn btn-primary">Next: Rules →</button></div>
       </div>
     `);
-    document.querySelectorAll('[data-pick-type]').forEach((b) => { b.onclick = () => { addAccDraft.type = b.dataset.pickType; addAccDraft.firmId = b.dataset.pickType === 'CFD' ? 'ftmo' : 'topstep'; renderAddEditModal(); }; });
-    document.querySelectorAll('[data-pick-firm]').forEach((b) => { b.onclick = () => { addAccDraft.firmId = b.dataset.pickFirm; renderAddEditModal(); }; });
+    document.querySelectorAll('[data-pick-type]').forEach((b) => { b.onclick = () => { addAccDraft.type = b.dataset.pickType; addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickType === 'CFD' ? 'ftmo' : 'topstep'; renderAddEditModal(); }; });
+    document.getElementById('pickCustomFirm').onclick = () => { addAccDraft.isCustom = true; addAccDraft.step = 2; renderAddEditModal(); };
+    document.querySelectorAll('[data-pick-firm]').forEach((b) => { b.onclick = () => { addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickFirm; renderAddEditModal(); }; });
     document.getElementById('nextAccStep').onclick = () => { addAccDraft.step = 2; renderAddEditModal(); };
     return;
   }
 
   const v = existing || {
-    nickname: `${firm.name} ${isF ? '50K Eval' : '100K'}`, size: firm.defaultSize, balance: firm.defaultSize,
-    phase: isF ? 'Eval' : 'Phase 1', profitTargetUsd: isF ? firm.defaultTargetUsd : Math.round(firm.defaultSize * firm.defaultTarget / 100),
+    firmName: isCustom ? '' : firm.name,
+    short: isCustom ? '' : firm.short,
+    platform: firm.platforms[0],
+    accountModel: '2-step',
+    nickname: isCustom ? '' : `${firm.name} ${isF ? '50K' : '100K'}`,
+    size: firm.defaultSize, balance: firm.defaultSize,
+    phase: 'Phase 1',
+    profitTargetUsd: isF ? firm.defaultTargetUsd : Math.round(firm.defaultSize * firm.defaultTarget / 100),
     maxDdUsd: isF ? firm.defaultMaxDdUsd : Math.round(firm.defaultSize * firm.defaultMaxDd / 100),
     dllUsd: isF ? firm.defaultDllUsd : Math.round(firm.defaultSize * firm.defaultDll / 100),
     ddMode: firm.ddMode, consistencyPct: firm.consistencyPct || 0, inactivityDays: firm.inactivityDays || 30,
-    maxContracts: firm.maxContracts || '', flatByTime: firm.flatByTime || '', newsRule: firm.newsRule, weekendRule: firm.weekendRule, minDays: firm.minDays || 0
+    maxContracts: firm.maxContracts || '', flatByTime: firm.flatByTime || '', newsRule: firm.newsRule, weekendRule: firm.weekendRule, profitSplit: firm.defaultSplit
   };
 
   openModal(`
     <div class="modal-sheet modal-wide stack">
-      <div class="between"><strong>${existing ? 'Edit' : 'Add'} ${esc(firm.name)} (${isF ? 'Futures' : 'CFD'})</strong><button type="button" class="icon-btn" data-close-modal>×</button></div>
+      <div class="between">
+        <strong>${existing ? 'Edit' : 'Add'} ${isCustom ? 'Custom Prop Firm' : esc(firm.name)} (${isF ? 'Futures' : 'CFD'})</strong>
+        <button type="button" class="icon-btn" data-close-modal>×</button>
+      </div>
       <form id="accRuleForm" class="stack" style="gap:12px;">
+        ${isCustom ? `
+          <div class="card stack" style="background:var(--bg);padding:12px;gap:10px;">
+            <strong style="font-size:12px;">Custom Prop Firm Details</strong>
+            <div class="grid-3">
+              <div class="field" style="grid-column:span 2;"><label>Firm Name</label><input name="customFirmName" required value="${esc(v.firmName || '')}" placeholder="e.g. Lucid Trading, Goat Funded..." /></div>
+              <div class="field"><label>Short Code</label><input name="customShort" maxlength="3" value="${esc(v.short || '')}" placeholder="LT" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="field"><label>Market Type</label><select name="customType"><option value="CFD" ${!isF ? 'selected' : ''}>CFD</option><option value="Futures" ${isF ? 'selected' : ''}>Futures</option></select></div>
+              <div class="field"><label>Platform</label><input name="platform" value="${esc(v.platform || 'MT5')}" placeholder="MT5, Tradovate, ProjectX..." /></div>
+            </div>
+            <div class="row" style="gap:6px;">
+              <span class="field-label">Badge Color:</span>
+              ${CUSTOM_COLORS.map((c) => `<button type="button" class="color-swatch ${d.customColor === c ? 'active' : ''}" style="background:${c}" data-swatch="${c}"></button>`).join('')}
+            </div>
+          </div>
+        ` : `<input type="hidden" name="platform" value="${esc(v.platform || firm.platforms[0])}" />`}
+
         <div class="grid-2">
-          <div class="field"><label>Account Nickname</label><input name="nickname" required value="${esc(v.nickname)}" /></div>
-          <div class="field"><label>Phase</label><select name="phase">${(isF ? ['Eval', 'Funded', 'Live'] : ['Phase 1', 'Phase 2', 'Funded']).map((p) => `<option ${v.phase === p ? 'selected' : ''}>${p}</option>`).join('')}</select></div>
-          <div class="field"><label>Account Size ($)</label><input name="size" type="number" value="${v.size}" class="num" /></div>
-          <div class="field"><label>Current Balance ($)</label><input name="balance" type="number" value="${v.balance}" class="num" /></div>
-          <div class="field"><label>Profit Target ($)</label><input name="profitTargetUsd" type="number" value="${v.profitTargetUsd}" class="num" /></div>
+          <div class="field"><label>Account Model</label>
+            <select name="accountModel" id="accModelSelect">
+              <option value="2-step" ${(v.accountModel || '2-step') === '2-step' ? 'selected' : ''}>2-Step (Phase 1 → Phase 2 → Funded)</option>
+              <option value="1-step" ${v.accountModel === '1-step' ? 'selected' : ''}>1-Step (Phase 1 → Funded)</option>
+              <option value="instant" ${v.accountModel === 'instant' ? 'selected' : ''}>Instant Account</option>
+            </select>
+          </div>
+          <div class="field"><label>Current Phase</label>
+            <select name="phase" id="accPhaseSelect">
+              ${['Phase 1', 'Phase 2', 'Funded', 'Instant'].map((p) => `<option ${(v.phase === 'Eval' ? 'Phase 1' : v.phase) === p ? 'selected' : ''}>${p}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Account Size ($) — Quick Pick or Custom</label>
+          <div class="size-pills">
+            ${ACCOUNT_SIZES.map((sz) => `<button type="button" class="size-pill ${Number(v.size) === sz ? 'active' : ''}" data-pick-size="${sz}">$${sz >= 1000 ? `${sz / 1000}K` : sz}</button>`).join('')}
+          </div>
+          <input name="size" id="accSizeInput" type="number" value="${v.size}" class="num" />
+        </div>
+
+        <div class="grid-2">
+          <div class="field"><label>Account Nickname</label><input name="nickname" required value="${esc(v.nickname)}" placeholder="e.g. 100K Eval #1" /></div>
+          <div class="field"><label>Current Balance ($)</label><input name="balance" id="accBalInput" type="number" value="${v.balance}" class="num" /></div>
+          <div class="field"><label>Profit Target ($ · 0=none)</label><input name="profitTargetUsd" type="number" value="${v.profitTargetUsd}" class="num" /></div>
           <div class="field"><label>Max Drawdown ($)</label><input name="maxDdUsd" type="number" value="${v.maxDdUsd}" class="num" /></div>
           <div class="field"><label>Daily Loss Limit ($ · 0=none)</label><input name="dllUsd" type="number" value="${v.dllUsd}" class="num" /></div>
           <div class="field"><label>Drawdown Mode</label><select name="ddMode">${(isF ? ['EOD Trailing', 'Intraday Trailing', 'Static'] : ['Static', 'Trailing']).map((m) => `<option ${v.ddMode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
@@ -1189,6 +1559,7 @@ function renderAddEditModal() {
           `}
         </div>
         <div class="row" style="justify-content:flex-end;">
+          ${!existing ? `<button type="button" id="backToStep1" class="btn" style="margin-right:auto;">← Back</button>` : ''}
           <button type="button" class="btn" data-close-modal>Cancel</button>
           <button type="submit" class="btn btn-primary">${existing ? 'Save Changes' : 'Add Account'}</button>
         </div>
@@ -1196,20 +1567,74 @@ function renderAddEditModal() {
     </div>
   `);
 
+  const backBtn = document.getElementById('backToStep1');
+  if (backBtn) backBtn.onclick = () => { addAccDraft.step = 1; renderAddEditModal(); };
+
+  document.querySelectorAll('[data-swatch]').forEach((s) => {
+    s.onclick = () => {
+      addAccDraft.customColor = s.dataset.swatch;
+      document.querySelectorAll('[data-swatch]').forEach((el) => el.classList.toggle('active', el === s));
+    };
+  });
+
+  document.querySelectorAll('[data-pick-size]').forEach((p) => {
+    p.onclick = () => {
+      const sz = Number(p.dataset.pickSize);
+      document.getElementById('accSizeInput').value = sz;
+      if (!existing) document.getElementById('accBalInput').value = sz;
+      document.querySelectorAll('[data-pick-size]').forEach((el) => el.classList.toggle('active', el === p));
+    };
+  });
+
+  document.getElementById('accModelSelect').onchange = (e) => {
+    const sel = document.getElementById('accPhaseSelect');
+    if (e.target.value === 'instant') sel.value = 'Instant';
+    else if (sel.value === 'Instant') sel.value = 'Phase 1';
+  };
+
   document.getElementById('accRuleForm').onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const chosenFirmName = isCustom ? String(fd.get('customFirmName') || 'Custom Firm').trim() : firm.name;
+    const chosenShort = isCustom
+      ? (String(fd.get('customShort') || '').trim() || chosenFirmName.slice(0, 2)).toUpperCase()
+      : firm.short;
+    const chosenType = isCustom ? (fd.get('customType') || d.type) : firm.type;
+    const chosenModel = fd.get('accountModel') || '2-step';
+    const chosenPhase = chosenModel === 'instant' && !existing ? 'Instant' : (fd.get('phase') || 'Phase 1');
+    const size = Number(fd.get('size')) || 50000;
+    const balance = Number(fd.get('balance')) || size;
+
     const fields = {
-      nickname: fd.get('nickname'), phase: fd.get('phase'), size: Number(fd.get('size')) || 50000, balance: Number(fd.get('balance')) || 50000,
-      profitTargetUsd: Number(fd.get('profitTargetUsd')) || 0, maxDdUsd: Number(fd.get('maxDdUsd')) || 2000, dllUsd: Number(fd.get('dllUsd')) || 0,
-      ddMode: fd.get('ddMode'), consistencyPct: Number(fd.get('consistencyPct')) || 0, inactivityDays: Number(fd.get('inactivityDays')) || 30,
-      maxContracts: fd.get('maxContracts') || '', flatByTime: fd.get('flatByTime') || '', newsRule: fd.get('newsRule') || firm.newsRule, weekendRule: fd.get('weekendRule') || firm.weekendRule
+      firmName: chosenFirmName,
+      short: chosenShort,
+      color: isCustom ? addAccDraft.customColor : firm.color,
+      type: chosenType,
+      platform: fd.get('platform') || firm.platforms[0],
+      accountModel: chosenModel,
+      nickname: fd.get('nickname'),
+      phase: chosenPhase,
+      size,
+      balance,
+      profitTargetUsd: Number(fd.get('profitTargetUsd')) || 0,
+      maxDdUsd: Number(fd.get('maxDdUsd')) || 2000,
+      dllUsd: Number(fd.get('dllUsd')) || 0,
+      ddMode: fd.get('ddMode'),
+      consistencyPct: Number(fd.get('consistencyPct')) || 0,
+      inactivityDays: Number(fd.get('inactivityDays')) || 30,
+      maxContracts: fd.get('maxContracts') || '',
+      flatByTime: fd.get('flatByTime') || '',
+      newsRule: fd.get('newsRule') || firm.newsRule,
+      weekendRule: fd.get('weekendRule') || firm.weekendRule
     };
+
     const target = existing || {
-      id: `acc_${Date.now()}`, firmId: firm.id, firmName: firm.name, short: firm.short, color: firm.color, type: firm.type,
-      accountNumber: '', platform: firm.platforms[0], equity: fields.balance, highWaterMark: fields.balance, dayStartBalance: fields.balance,
-      status: 'Active', dllMode: firm.dllMode, lockAtStarting: firm.type === 'Futures', tradingDays: 0, lastTradedDate: TODAY_ISO,
-      profitSplit: firm.defaultSplit, payoutFreq: firm.payoutFreq, startedAt: TODAY_ISO, resets: 0, ledger: []
+      id: `acc_${Date.now()}`,
+      firmId: isCustom ? `custom_${chosenFirmName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}` : firm.id,
+      accountNumber: '', equity: fields.balance, highWaterMark: fields.balance, dayStartBalance: fields.balance,
+      status: 'Active', failedAtPhase: '', breachReason: '', dllMode: firm.dllMode, lockAtStarting: chosenType === 'Futures',
+      tradingDays: 0, lastTradedDate: TODAY_ISO, profitSplit: firm.defaultSplit, payoutFreq: firm.payoutFreq,
+      startedAt: TODAY_ISO, resets: 0, ledger: []
     };
     Object.assign(target, fields); target.equity = target.balance;
     if (!existing) { state.accounts.unshift(target); ui.activeTab = 'accounts'; ui.accountsSubTab = 'portfolio'; }
@@ -1217,7 +1642,7 @@ function renderAddEditModal() {
       saveLocalSnapshot(state);
       await upsertAccount(currentUser, target);
       closeModal(); render();
-      toast(existing ? 'Account updated' : 'Account added');
+      toast(existing ? 'Account updated' : `${chosenFirmName} account added`);
     } catch (err) { toast(err.message); }
   };
 }
@@ -1276,6 +1701,15 @@ if ('serviceWorker' in navigator) {
   try {
     await initSupabaseClient();
     if (isCloudMode()) {
+      onAuthChange(async (event, user) => {
+        if (event === 'SIGNED_IN' && user && !currentUser) {
+          currentUser = user;
+          await enterApp();
+        } else if (event === 'SIGNED_OUT') {
+          currentUser = null;
+          renderAuthGate();
+        }
+      });
       currentUser = await getSessionUser();
       if (!currentUser) { renderAuthGate(); return; }
       await enterApp();
