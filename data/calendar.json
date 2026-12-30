@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-28T00:26:55.094Z",
+  "updated_at": "2026-12-30T13:35:38.416Z",
   "source": "Forex Factory",
   "events": [
     {
@@ -102,6 +102,17 @@
       "source": "Forex Factory"
     },
     {
+      "id": "0f426dc7dde3e6ef",
+      "event_utc": "2026-12-28T14:30:00.000Z",
+      "currency": "USD",
+      "impact": "Medium",
+      "title": "President Trump Speaks",
+      "actual": "—",
+      "forecast": "—",
+      "previous": "—",
+      "source": "Forex Factory"
+    },
+    {
       "id": "401e392caaea7f13",
       "event_utc": "2026-12-29T14:00:00.000Z",
       "currency": "USD",
@@ -141,7 +152,7 @@
       "impact": "Low",
       "title": "Nationwide HPI m/m",
       "actual": "—",
-      "forecast": "—",
+      "forecast": "-0.1%",
       "previous": "-0.2%",
       "source": "Forex Factory"
     },
@@ -196,7 +207,7 @@
       "impact": "Low",
       "title": "Chicago PMI",
       "actual": "—",
-      "forecast": "56.1",
+      "forecast": "56.2",
       "previous": "57.4",
       "source": "Forex Factory"
     },
@@ -207,7 +218,7 @@
       "impact": "Low",
       "title": "Crude Oil Inventories",
       "actual": "—",
-      "forecast": "—",
+      "forecast": "0.5M",
       "previous": "0.8M",
       "source": "Forex Factory"
     },
@@ -240,7 +251,7 @@
       "impact": "Low",
       "title": "Manufacturing PMI",
       "actual": "—",
-      "forecast": "49.3",
+      "forecast": "49.4",
       "previous": "49.4",
       "source": "Forex Factory"
     },
@@ -273,7 +284,7 @@
       "impact": "Low",
       "title": "Unemployment Claims",
       "actual": "—",
-      "forecast": "189K",
+      "forecast": "188K",
       "previous": "181K",
       "source": "Forex Factory"
     },
@@ -284,7 +295,7 @@
       "impact": "Low",
       "title": "Natural Gas Storage",
       "actual": "—",
-      "forecast": "—",
+      "forecast": "-92B",
       "previous": "-101B",
       "source": "Forex Factory"
     },
