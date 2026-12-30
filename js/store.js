@@ -354,6 +354,27 @@ export async function insertLedgerEntry(user, accountId, entry) {
   if (error) throw error;
 }
 
+export async function upsertLedgerEntry(user, accountId, entry) {
+  if (!supabase || !user) return;
+  const { error } = await supabase.from('ledger_entries').upsert({
+    id: entry.id,
+    user_id: user.id,
+    account_id: accountId,
+    entry_date: entry.date,
+    kind: entry.kind,
+    gross_amount: entry.gross,
+    net_amount: entry.net,
+    note: entry.note || ''
+  });
+  if (error) throw error;
+}
+
+export async function deleteLedgerEntry(user, entryId) {
+  if (!supabase || !user || !entryId) return;
+  const { error } = await supabase.from('ledger_entries').delete().eq('id', entryId).eq('user_id', user.id);
+  if (error) throw error;
+}
+
 export async function uploadChartBlob(user, tradeId, slot, blob, ext = 'webp') {
   if (!supabase || !user || !blob) return '';
   const path = `${user.id}/${tradeId}_${slot}_${Date.now()}.${ext}`;

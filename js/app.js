@@ -14,6 +14,8 @@ import {
   upsertTrade,
   deleteTrade,
   insertLedgerEntry,
+  upsertLedgerEntry,
+  deleteLedgerEntry,
   uploadChartBlob,
   loadCalendarEvents,
   loadMyFeedback,
@@ -52,7 +54,7 @@ const ui = {
 };
 
 let state = createSeedData(TODAY_ISO);
-let addAccDraft = { step: 1, type: 'Futures', firmId: 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null };
+let addAccDraft = { step: 1, type: 'Futures', firmId: 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null, data: null, balanceTouched: false };
 let chartDraft = { beforeDataUrl: '', beforeBlob: null, beforeExt: 'webp', afterDataUrl: '', afterBlob: null, afterExt: 'webp' };
 
 // =============================================================================
@@ -1402,10 +1404,12 @@ function openAccountDetailModal(id) {
     : acc.phase === 'Phase 2' ? 'Funded'
     : null;
 
+  const initialFee = (acc.ledger || []).filter((l) => l.kind === 'Challenge Fee').reduce((s, l) => s + Math.abs(Number(l.net) || 0), 0);
+
   openModal(`
     <div class="modal-sheet modal-wide stack">
       <div class="between">
-        <div class="row"><div class="avatar" style="background:${acc.color}">${esc(acc.short)}</div><div><strong style="font-size:16px;">${esc(acc.firmName)} — ${esc(acc.nickname)}</strong><div class="muted" style="font-size:12px;">${acc.type} · ${model === 'instant' ? 'Instant' : model === '1-step' ? '1-Step' : '2-Step'} · ${esc(acc.platform)} · ${fmtUsd(acc.size)}</div></div></div>
+        <div class="row"><div class="avatar" style="background:${acc.color}">${esc(acc.short)}</div><div><strong style="font-size:16px;">${esc(acc.firmName)} — ${esc(acc.nickname)}</strong><div class="muted" style="font-size:12px;">${acc.type} · ${model === 'instant' ? 'Instant' : model === '1-step' ? '1-Step' : '2-Step'} · ${esc(acc.platform)} · ${fmtUsd(acc.size)}${acc.startedAt ? ` · Started ${esc(acc.startedAt)}` : ''}${initialFee > 0 ? ` · Paid ${fmtUsd(initialFee)}` : ''}</div></div></div>
         <button type="button" class="icon-btn" data-close-modal>×</button>
       </div>
       ${acc.status === 'Breached' ? `<div class="alert"><span><strong>Failed at ${esc(acc.failedAtPhase || acc.phase)}</strong>${acc.breachReason ? ` — ${esc(acc.breachReason)}` : ''}</span><button type="button" id="detReactivate" class="btn btn-sm">Reactivate</button></div>` : ''}
@@ -1511,22 +1515,204 @@ function openMarkFailedModal(accId) {
   };
 }
 
+function buildDefaultAccDraftData(firm, isCustom, type) {
+  const isF = type === 'Futures';
+  const sz = firm.defaultSize || 50000;
+  return {
+    firmName: isCustom ? '' : firm.name,
+    short: isCustom ? '' : firm.short,
+    platform: firm.platforms?.[0] || (isF ? 'Tradovate' : 'MT5'),
+    accountModel: '2-step',
+    phase: 'Phase 1',
+    size: sz,
+    profitTargetUsd: isF ? (firm.defaultTargetUsd || 3000) : Math.round(sz * (firm.defaultTarget || 8) / 100),
+    maxDdUsd: isF ? (firm.defaultMaxDdUsd || 2000) : Math.round(sz * (firm.defaultMaxDd || 10) / 100),
+    dllUsd: isF ? (firm.defaultDllUsd || 1000) : Math.round(sz * (firm.defaultDll || 5) / 100),
+    ddMode: firm.ddMode || (isF ? 'EOD Trailing' : 'Static'),
+    consistencyPct: firm.consistencyPct || 0,
+    inactivityDays: firm.inactivityDays || 30,
+    maxContracts: firm.maxContracts || '',
+    flatByTime: firm.flatByTime || '',
+    newsRule: firm.newsRule || 'Allowed',
+    weekendRule: firm.weekendRule || (isF ? 'No (Intraday)' : 'Yes'),
+    nickname: isCustom ? '' : `${firm.name} ${sz >= 1000 ? `${sz / 1000}K` : sz}`,
+    balance: sz,
+    startedAt: TODAY_ISO,
+    purchaseFee: ''
+  };
+}
+
+function getInitialFeeEntry(acc) {
+  const entries = (acc?.ledger || []).filter((l) => l.kind === 'Challenge Fee');
+  return entries.find((l) => String(l.id || '').startsWith('l_fee_')) || entries[0] || null;
+}
+
 function openAddAccountModal(preFirmId = null) {
   if (preFirmId === '__custom__') {
-    addAccDraft = { step: 2, type: ui.accountsAssetFilter === 'CFD' ? 'CFD' : 'Futures', firmId: '__custom__', isCustom: true, customColor: '#0d7a6e', editingId: null };
+    addAccDraft = { step: 2, type: ui.accountsAssetFilter === 'CFD' ? 'CFD' : 'Futures', firmId: '__custom__', isCustom: true, customColor: '#0d7a6e', editingId: null, data: null, balanceTouched: false };
     renderAddEditModal();
     return;
   }
   const f = preFirmId ? FIRM_DIRECTORY.find((x) => x.id === preFirmId) : null;
-  addAccDraft = { step: preFirmId ? 2 : 1, type: f ? f.type : 'Futures', firmId: preFirmId || 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null };
+  addAccDraft = { step: preFirmId ? 2 : 1, type: f ? f.type : 'Futures', firmId: preFirmId || 'topstep', isCustom: false, customColor: '#0d7a6e', editingId: null, data: null, balanceTouched: false };
   renderAddEditModal();
 }
 
 function openEditAccountModal(accId) {
   const acc = getAccount(accId); if (!acc) return;
   const isCustom = !FIRM_DIRECTORY.some((f) => f.id === acc.firmId);
-  addAccDraft = { step: 2, type: acc.type, firmId: acc.firmId, isCustom, customColor: acc.color || '#0d7a6e', editingId: accId };
+  const feeEntry = getInitialFeeEntry(acc);
+  addAccDraft = {
+    step: 2,
+    type: acc.type,
+    firmId: acc.firmId,
+    isCustom,
+    customColor: acc.color || '#0d7a6e',
+    editingId: accId,
+    balanceTouched: true,
+    data: {
+      firmName: acc.firmName || '',
+      short: acc.short || '',
+      platform: acc.platform || '',
+      accountModel: acc.accountModel || (acc.phase === 'Instant' ? 'instant' : '2-step'),
+      phase: acc.phase === 'Eval' ? 'Phase 1' : (acc.phase || 'Phase 1'),
+      size: acc.size,
+      profitTargetUsd: acc.profitTargetUsd ?? 0,
+      maxDdUsd: acc.maxDdUsd ?? 0,
+      dllUsd: acc.dllUsd ?? 0,
+      ddMode: acc.ddMode || (acc.type === 'Futures' ? 'EOD Trailing' : 'Static'),
+      consistencyPct: acc.consistencyPct || 0,
+      inactivityDays: acc.inactivityDays || 30,
+      maxContracts: acc.maxContracts || '',
+      flatByTime: acc.flatByTime || '',
+      newsRule: acc.newsRule || 'Allowed',
+      weekendRule: acc.weekendRule || 'Yes',
+      nickname: acc.nickname || '',
+      balance: acc.balance,
+      startedAt: acc.startedAt || TODAY_ISO,
+      purchaseFee: feeEntry ? Math.abs(Number(feeEntry.net) || 0) : ''
+    }
+  };
   renderAddEditModal();
+}
+
+async function saveAccountDraft(existing, firm, isCustom) {
+  const d = addAccDraft;
+  const v = d.data;
+  const chosenFirmName = isCustom ? String(v.firmName || 'Custom Firm').trim() : firm.name;
+  const chosenShort = isCustom
+    ? (String(v.short || '').trim() || chosenFirmName.slice(0, 2)).toUpperCase()
+    : firm.short;
+  const chosenType = isCustom ? (v.customType || d.type) : firm.type;
+  const chosenModel = v.accountModel || '2-step';
+  const chosenPhase = chosenModel === 'instant' && !existing ? 'Instant' : (v.phase || 'Phase 1');
+  const size = Number(v.size) || 50000;
+  const rawBal = v.balance === '' || v.balance === null || v.balance === undefined ? size : Number(v.balance);
+  const balance = Number.isFinite(rawBal) ? rawBal : size;
+  const sizeLabel = size >= 1000 ? `${size / 1000}K` : size;
+  const nickname = String(v.nickname || '').trim() || `${chosenFirmName} ${sizeLabel}`;
+  const startedAt = v.startedAt || TODAY_ISO;
+  const purchaseFee = Math.max(0, Number(v.purchaseFee) || 0);
+
+  const fields = {
+    firmName: chosenFirmName,
+    short: chosenShort,
+    color: isCustom ? d.customColor : firm.color,
+    type: chosenType,
+    platform: v.platform || firm.platforms[0],
+    accountModel: chosenModel,
+    nickname,
+    phase: chosenPhase,
+    size,
+    balance,
+    profitTargetUsd: Number(v.profitTargetUsd) || 0,
+    maxDdUsd: Number(v.maxDdUsd) || 0,
+    dllUsd: Number(v.dllUsd) || 0,
+    ddMode: v.ddMode,
+    consistencyPct: Number(v.consistencyPct) || 0,
+    inactivityDays: Number(v.inactivityDays) || 30,
+    maxContracts: v.maxContracts || '',
+    flatByTime: v.flatByTime || '',
+    newsRule: v.newsRule || firm.newsRule,
+    weekendRule: v.weekendRule || firm.weekendRule,
+    startedAt
+  };
+
+  const target = existing || {
+    id: `acc_${Date.now()}`,
+    firmId: isCustom ? `custom_${chosenFirmName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}` : firm.id,
+    accountNumber: '', equity: fields.balance, highWaterMark: fields.balance, dayStartBalance: fields.balance,
+    status: 'Active', failedAtPhase: '', breachReason: '', dllMode: firm.dllMode, lockAtStarting: chosenType === 'Futures',
+    tradingDays: 0, lastTradedDate: startedAt, profitSplit: firm.defaultSplit, payoutFreq: firm.payoutFreq,
+    startedAt, resets: 0, ledger: []
+  };
+
+  Object.assign(target, fields);
+  target.equity = target.balance;
+  if (!target.ledger) target.ledger = [];
+
+  if (!existing) {
+    state.accounts.unshift(target);
+    ui.activeTab = 'accounts';
+    ui.accountsSubTab = 'portfolio';
+  }
+
+  // Sync initial Challenge Fee ledger entry cleanly with Payouts & Costs
+  let ledgerOp = null;
+  if (!existing) {
+    if (purchaseFee > 0) {
+      const feeEntry = {
+        id: `l_fee_${Date.now()}`,
+        date: startedAt,
+        kind: 'Challenge Fee',
+        gross: purchaseFee,
+        net: -purchaseFee,
+        note: `Initial cost for ${nickname}`
+      };
+      target.ledger.unshift(feeEntry);
+      ledgerOp = { type: 'insert', entry: feeEntry };
+    }
+  } else {
+    const prevFee = getInitialFeeEntry(target);
+    if (purchaseFee > 0) {
+      if (prevFee) {
+        const prevAmt = Math.abs(Number(prevFee.net) || 0);
+        if (prevAmt !== purchaseFee || prevFee.date !== startedAt) {
+          prevFee.gross = purchaseFee;
+          prevFee.net = -purchaseFee;
+          prevFee.date = startedAt;
+          ledgerOp = { type: 'upsert', entry: prevFee };
+        }
+      } else {
+        const feeEntry = {
+          id: `l_fee_${Date.now()}`,
+          date: startedAt,
+          kind: 'Challenge Fee',
+          gross: purchaseFee,
+          net: -purchaseFee,
+          note: `Initial cost for ${nickname}`
+        };
+        target.ledger.unshift(feeEntry);
+        ledgerOp = { type: 'insert', entry: feeEntry };
+      }
+    } else if (prevFee) {
+      target.ledger = target.ledger.filter((l) => l.id !== prevFee.id);
+      ledgerOp = { type: 'delete', entry: prevFee };
+    }
+  }
+
+  try {
+    saveLocalSnapshot(state);
+    await upsertAccount(currentUser, target);
+    if (ledgerOp?.type === 'insert') await insertLedgerEntry(currentUser, target.id, ledgerOp.entry);
+    else if (ledgerOp?.type === 'upsert') await upsertLedgerEntry(currentUser, target.id, ledgerOp.entry);
+    else if (ledgerOp?.type === 'delete') await deleteLedgerEntry(currentUser, ledgerOp.entry.id);
+    closeModal();
+    render();
+    toast(existing ? 'Account updated' : `${chosenFirmName} account added`);
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 function renderAddEditModal() {
@@ -1553,13 +1739,16 @@ function renderAddEditModal() {
       }
     : preset;
 
-  const isF = (existing ? existing.type : d.type) === 'Futures';
+  const isF = (d.data?.customType || (existing ? existing.type : d.type)) === 'Futures';
 
+  // ---------------------------------------------------------------------------
+  // STEP 1/3 — Select Prop Firm (same as before)
+  // ---------------------------------------------------------------------------
   if (d.step === 1 && !existing) {
     const list = FIRM_DIRECTORY.filter((f) => f.type === d.type);
     openModal(`
       <div class="modal-sheet stack">
-        <div class="between"><strong>Add Prop Firm Account (Step 1/2)</strong><button type="button" class="icon-btn" data-close-modal>×</button></div>
+        <div class="between"><strong>Add Prop Firm Account (Step 1/3)</strong><button type="button" class="icon-btn" data-close-modal>×</button></div>
         <div class="grid-2">${['CFD', 'Futures'].map((t) => `<button type="button" class="btn ${d.type === t ? 'btn-primary' : ''}" data-pick-type="${t}">${t}</button>`).join('')}</div>
         <button type="button" id="pickCustomFirm" class="card clickable between" style="width:100%;padding:11px 14px;border-style:dashed;${d.isCustom ? 'border-color:var(--accent-text);background:var(--accent-soft);' : ''}">
           <div class="row"><div class="avatar" style="width:30px;height:30px;font-size:16px;background:var(--accent);">+</div><div style="text-align:left;"><div style="font-weight:700;font-size:13px;">Custom Prop Firm</div><div class="muted" style="font-size:11px;">Add any firm not listed below (same options &amp; rules)</div></div></div>
@@ -1571,95 +1760,245 @@ function renderAddEditModal() {
         <div class="row" style="justify-content:flex-end;"><button type="button" class="btn" data-close-modal>Cancel</button><button type="button" id="nextAccStep" class="btn btn-primary">Next: Rules →</button></div>
       </div>
     `);
-    document.querySelectorAll('[data-pick-type]').forEach((b) => { b.onclick = () => { addAccDraft.type = b.dataset.pickType; addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickType === 'CFD' ? 'ftmo' : 'topstep'; renderAddEditModal(); }; });
-    document.getElementById('pickCustomFirm').onclick = () => { addAccDraft.isCustom = true; addAccDraft.step = 2; renderAddEditModal(); };
-    document.querySelectorAll('[data-pick-firm]').forEach((b) => { b.onclick = () => { addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickFirm; renderAddEditModal(); }; });
+    document.querySelectorAll('[data-pick-type]').forEach((b) => { b.onclick = () => { addAccDraft.type = b.dataset.pickType; addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickType === 'CFD' ? 'ftmo' : 'topstep'; addAccDraft.data = null; addAccDraft.balanceTouched = false; renderAddEditModal(); }; });
+    document.getElementById('pickCustomFirm').onclick = () => { addAccDraft.isCustom = true; addAccDraft.data = null; addAccDraft.balanceTouched = false; addAccDraft.step = 2; renderAddEditModal(); };
+    document.querySelectorAll('[data-pick-firm]').forEach((b) => { b.onclick = () => { addAccDraft.isCustom = false; addAccDraft.firmId = b.dataset.pickFirm; addAccDraft.data = null; addAccDraft.balanceTouched = false; renderAddEditModal(); }; });
     document.getElementById('nextAccStep').onclick = () => { addAccDraft.step = 2; renderAddEditModal(); };
     return;
   }
 
-  const v = existing || {
-    firmName: isCustom ? '' : firm.name,
-    short: isCustom ? '' : firm.short,
-    platform: firm.platforms[0],
-    accountModel: '2-step',
-    nickname: isCustom ? '' : `${firm.name} ${isF ? '50K' : '100K'}`,
-    size: firm.defaultSize, balance: firm.defaultSize,
-    phase: 'Phase 1',
-    profitTargetUsd: isF ? firm.defaultTargetUsd : Math.round(firm.defaultSize * firm.defaultTarget / 100),
-    maxDdUsd: isF ? firm.defaultMaxDdUsd : Math.round(firm.defaultSize * firm.defaultMaxDd / 100),
-    dllUsd: isF ? firm.defaultDllUsd : Math.round(firm.defaultSize * firm.defaultDll / 100),
-    ddMode: firm.ddMode, consistencyPct: firm.consistencyPct || 0, inactivityDays: firm.inactivityDays || 30,
-    maxContracts: firm.maxContracts || '', flatByTime: firm.flatByTime || '', newsRule: firm.newsRule, weekendRule: firm.weekendRule, profitSplit: firm.defaultSplit
-  };
+  if (!d.data) {
+    d.data = buildDefaultAccDraftData(firm, isCustom, isF ? 'Futures' : 'CFD');
+    if (isCustom) d.data.customType = isF ? 'Futures' : 'CFD';
+  }
+  const v = d.data;
+
+  // ---------------------------------------------------------------------------
+  // STEP 2/3 — Prop Firm Rules
+  // ---------------------------------------------------------------------------
+  if (d.step === 2) {
+    openModal(`
+      <div class="modal-sheet modal-wide stack">
+        <div class="between">
+          <div>
+            <strong>${existing ? 'Edit' : 'Add'} ${isCustom ? (v.firmName ? esc(v.firmName) : 'Custom Prop Firm') : esc(firm.name)} — Rules${existing ? '' : ' (Step 2/3)'}</strong>
+            <div class="muted" style="font-size:12px;">Set account model, size, and prop firm rules.</div>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal>×</button>
+        </div>
+        ${existing ? `
+          <div class="seg seg-soft">
+            <button type="button" class="active" data-edit-step="2">Rules</button>
+            <button type="button" data-edit-step="3">Details</button>
+          </div>
+        ` : ''}
+        <form id="accRuleForm" class="stack" style="gap:12px;">
+          ${isCustom ? `
+            <div class="card stack" style="background:var(--bg);padding:12px;gap:10px;">
+              <strong style="font-size:12px;">Custom Prop Firm Details</strong>
+              <div class="grid-3">
+                <div class="field" style="grid-column:span 2;"><label>Firm Name</label><input name="customFirmName" required value="${esc(v.firmName || '')}" placeholder="e.g. Lucid Trading, Goat Funded..." /></div>
+                <div class="field"><label>Short Code</label><input name="customShort" maxlength="3" value="${esc(v.short || '')}" placeholder="LT" /></div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label>Market Type</label><select name="customType" id="customTypeSelect"><option value="CFD" ${!isF ? 'selected' : ''}>CFD</option><option value="Futures" ${isF ? 'selected' : ''}>Futures</option></select></div>
+                <div class="field"><label>Platform</label><input name="platform" value="${esc(v.platform || 'MT5')}" placeholder="MT5, Tradovate, ProjectX..." /></div>
+              </div>
+              <div class="row" style="gap:6px;">
+                <span class="field-label">Badge Color:</span>
+                ${CUSTOM_COLORS.map((c) => `<button type="button" class="color-swatch ${d.customColor === c ? 'active' : ''}" style="background:${c}" data-swatch="${c}"></button>`).join('')}
+              </div>
+            </div>
+          ` : `<input type="hidden" name="platform" value="${esc(v.platform || firm.platforms[0])}" />`}
+
+          <div class="grid-2">
+            <div class="field"><label>Account Model</label>
+              <select name="accountModel" id="accModelSelect">
+                <option value="2-step" ${(v.accountModel || '2-step') === '2-step' ? 'selected' : ''}>2-Step (Phase 1 → Phase 2 → Funded)</option>
+                <option value="1-step" ${v.accountModel === '1-step' ? 'selected' : ''}>1-Step (Phase 1 → Funded)</option>
+                <option value="instant" ${v.accountModel === 'instant' ? 'selected' : ''}>Instant Account</option>
+              </select>
+            </div>
+            <div class="field"><label>Current Phase</label>
+              <select name="phase" id="accPhaseSelect">
+                ${['Phase 1', 'Phase 2', 'Funded', 'Instant'].map((p) => `<option ${(v.phase === 'Eval' ? 'Phase 1' : v.phase) === p ? 'selected' : ''}>${p}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Account Size ($) — Quick Pick or Custom</label>
+            <div class="size-pills">
+              ${ACCOUNT_SIZES.map((sz) => `<button type="button" class="size-pill ${Number(v.size) === sz ? 'active' : ''}" data-pick-size="${sz}">$${sz >= 1000 ? `${sz / 1000}K` : sz}</button>`).join('')}
+            </div>
+            <input name="size" id="accSizeInput" type="number" value="${v.size}" class="num" />
+          </div>
+
+          <div class="grid-2">
+            <div class="field"><label>Profit Target ($ · 0=none)</label><input name="profitTargetUsd" type="number" value="${v.profitTargetUsd}" class="num" /></div>
+            <div class="field"><label>Max Drawdown ($)</label><input name="maxDdUsd" type="number" value="${v.maxDdUsd}" class="num" /></div>
+            <div class="field"><label>Daily Loss Limit ($ · 0=none)</label><input name="dllUsd" type="number" value="${v.dllUsd}" class="num" /></div>
+            <div class="field"><label>Drawdown Mode</label><select name="ddMode">${(isF ? ['EOD Trailing', 'Intraday Trailing', 'Static'] : ['Static', 'Trailing']).map((m) => `<option ${v.ddMode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
+            <div class="field"><label class="teal">Consistency Rule (% · 0=none)</label><input name="consistencyPct" type="number" value="${v.consistencyPct || 0}" class="num" /></div>
+            <div class="field"><label class="teal">Inactivity Alert (days)</label><input name="inactivityDays" type="number" value="${v.inactivityDays || 30}" class="num" /></div>
+            ${isF ? `
+              <div class="field"><label>Max Contracts</label><input name="maxContracts" value="${esc(v.maxContracts || '')}" placeholder="5 Minis / 50 Micros" /></div>
+              <div class="field"><label>Flat By Time</label><input name="flatByTime" value="${esc(v.flatByTime || '')}" placeholder="4:10 PM ET" /></div>
+            ` : `
+              <div class="field"><label>News Rule</label><input name="newsRule" value="${esc(v.newsRule || '')}" placeholder="Restricted ±2m" /></div>
+              <div class="field"><label>Weekend Holding</label><input name="weekendRule" value="${esc(v.weekendRule || '')}" placeholder="Yes / No" /></div>
+            `}
+          </div>
+          <div class="row" style="justify-content:flex-end;">
+            ${!existing ? `<button type="button" id="backToStep1" class="btn" style="margin-right:auto;">← Back</button>` : ''}
+            <button type="button" class="btn" data-close-modal>Cancel</button>
+            ${existing ? `<button type="button" id="saveRulesNowBtn" class="btn btn-soft">Save Changes</button>` : ''}
+            <button type="submit" class="btn btn-primary">Next: Details →</button>
+          </div>
+        </form>
+      </div>
+    `);
+
+    const captureStep2 = () => {
+      const form = document.getElementById('accRuleForm');
+      if (!form) return;
+      const fd = new FormData(form);
+      if (isCustom) {
+        v.firmName = String(fd.get('customFirmName') || '').trim();
+        v.short = String(fd.get('customShort') || '').trim();
+        v.customType = fd.get('customType') || d.type;
+        d.type = v.customType;
+      }
+      v.platform = fd.get('platform') || v.platform;
+      v.accountModel = fd.get('accountModel') || '2-step';
+      v.phase = v.accountModel === 'instant' && !existing ? 'Instant' : (fd.get('phase') || 'Phase 1');
+      v.size = Number(fd.get('size')) || 50000;
+      if (!existing && !d.balanceTouched) v.balance = v.size;
+      v.profitTargetUsd = Number(fd.get('profitTargetUsd')) || 0;
+      v.maxDdUsd = Number(fd.get('maxDdUsd')) || 0;
+      v.dllUsd = Number(fd.get('dllUsd')) || 0;
+      v.ddMode = fd.get('ddMode') || v.ddMode;
+      v.consistencyPct = Number(fd.get('consistencyPct')) || 0;
+      v.inactivityDays = Number(fd.get('inactivityDays')) || 30;
+      if (fd.has('maxContracts')) v.maxContracts = fd.get('maxContracts') || '';
+      if (fd.has('flatByTime')) v.flatByTime = fd.get('flatByTime') || '';
+      if (fd.has('newsRule')) v.newsRule = fd.get('newsRule') || '';
+      if (fd.has('weekendRule')) v.weekendRule = fd.get('weekendRule') || '';
+    };
+
+    const backBtn = document.getElementById('backToStep1');
+    if (backBtn) backBtn.onclick = () => { captureStep2(); addAccDraft.step = 1; renderAddEditModal(); };
+
+    document.querySelectorAll('[data-edit-step]').forEach((b) => {
+      b.onclick = () => { captureStep2(); addAccDraft.step = Number(b.dataset.editStep); renderAddEditModal(); };
+    });
+
+    document.querySelectorAll('[data-swatch]').forEach((s) => {
+      s.onclick = () => {
+        addAccDraft.customColor = s.dataset.swatch;
+        document.querySelectorAll('[data-swatch]').forEach((el) => el.classList.toggle('active', el === s));
+      };
+    });
+
+    const ctSel = document.getElementById('customTypeSelect');
+    if (ctSel) {
+      ctSel.onchange = () => {
+        captureStep2();
+        v.ddMode = ctSel.value === 'Futures' ? 'EOD Trailing' : 'Static';
+        renderAddEditModal();
+      };
+    }
+
+    document.querySelectorAll('[data-pick-size]').forEach((p) => {
+      p.onclick = () => {
+        const sz = Number(p.dataset.pickSize);
+        document.getElementById('accSizeInput').value = sz;
+        v.size = sz;
+        if (!existing && !d.balanceTouched) v.balance = sz;
+        document.querySelectorAll('[data-pick-size]').forEach((el) => el.classList.toggle('active', el === p));
+      };
+    });
+
+    document.getElementById('accModelSelect').onchange = (e) => {
+      const sel = document.getElementById('accPhaseSelect');
+      if (e.target.value === 'instant') sel.value = 'Instant';
+      else if (sel.value === 'Instant') sel.value = 'Phase 1';
+    };
+
+    const saveNowBtn = document.getElementById('saveRulesNowBtn');
+    if (saveNowBtn) {
+      saveNowBtn.onclick = async () => {
+        const form = document.getElementById('accRuleForm');
+        if (!form.reportValidity()) return;
+        captureStep2();
+        await saveAccountDraft(existing, firm, isCustom);
+      };
+    }
+
+    document.getElementById('accRuleForm').onsubmit = (e) => {
+      e.preventDefault();
+      captureStep2();
+      if (!existing && !String(v.nickname || '').trim()) {
+        const fn = isCustom ? (v.firmName || 'Custom') : firm.name;
+        const szLbl = v.size >= 1000 ? `${v.size / 1000}K` : v.size;
+        v.nickname = `${fn} ${szLbl}`;
+      }
+      addAccDraft.step = 3;
+      renderAddEditModal();
+    };
+    return;
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP 3/3 — Account Details (Name, Current Balance, Started Date, Paid $)
+  // ---------------------------------------------------------------------------
+  const displayFirm = isCustom ? (v.firmName || 'Custom Prop Firm') : firm.name;
+  const modelLabel = v.accountModel === 'instant' ? 'Instant' : v.accountModel === '1-step' ? '1-Step' : '2-Step';
 
   openModal(`
-    <div class="modal-sheet modal-wide stack">
+    <div class="modal-sheet stack" style="max-width:480px;">
       <div class="between">
-        <strong>${existing ? 'Edit' : 'Add'} ${isCustom ? 'Custom Prop Firm' : esc(firm.name)} (${isF ? 'Futures' : 'CFD'})</strong>
+        <div>
+          <strong>${existing ? 'Edit' : 'Add'} ${esc(displayFirm)} — Details${existing ? '' : ' (Step 3/3)'}</strong>
+          <div class="muted" style="font-size:12px;">Enter your account name, balance, start date, and cost.</div>
+        </div>
         <button type="button" class="icon-btn" data-close-modal>×</button>
       </div>
-      <form id="accRuleForm" class="stack" style="gap:12px;">
-        ${isCustom ? `
-          <div class="card stack" style="background:var(--bg);padding:12px;gap:10px;">
-            <strong style="font-size:12px;">Custom Prop Firm Details</strong>
-            <div class="grid-3">
-              <div class="field" style="grid-column:span 2;"><label>Firm Name</label><input name="customFirmName" required value="${esc(v.firmName || '')}" placeholder="e.g. Lucid Trading, Goat Funded..." /></div>
-              <div class="field"><label>Short Code</label><input name="customShort" maxlength="3" value="${esc(v.short || '')}" placeholder="LT" /></div>
-            </div>
-            <div class="grid-2">
-              <div class="field"><label>Market Type</label><select name="customType"><option value="CFD" ${!isF ? 'selected' : ''}>CFD</option><option value="Futures" ${isF ? 'selected' : ''}>Futures</option></select></div>
-              <div class="field"><label>Platform</label><input name="platform" value="${esc(v.platform || 'MT5')}" placeholder="MT5, Tradovate, ProjectX..." /></div>
-            </div>
-            <div class="row" style="gap:6px;">
-              <span class="field-label">Badge Color:</span>
-              ${CUSTOM_COLORS.map((c) => `<button type="button" class="color-swatch ${d.customColor === c ? 'active' : ''}" style="background:${c}" data-swatch="${c}"></button>`).join('')}
-            </div>
-          </div>
-        ` : `<input type="hidden" name="platform" value="${esc(v.platform || firm.platforms[0])}" />`}
-
-        <div class="grid-2">
-          <div class="field"><label>Account Model</label>
-            <select name="accountModel" id="accModelSelect">
-              <option value="2-step" ${(v.accountModel || '2-step') === '2-step' ? 'selected' : ''}>2-Step (Phase 1 → Phase 2 → Funded)</option>
-              <option value="1-step" ${v.accountModel === '1-step' ? 'selected' : ''}>1-Step (Phase 1 → Funded)</option>
-              <option value="instant" ${v.accountModel === 'instant' ? 'selected' : ''}>Instant Account</option>
-            </select>
-          </div>
-          <div class="field"><label>Current Phase</label>
-            <select name="phase" id="accPhaseSelect">
-              ${['Phase 1', 'Phase 2', 'Funded', 'Instant'].map((p) => `<option ${(v.phase === 'Eval' ? 'Phase 1' : v.phase) === p ? 'selected' : ''}>${p}</option>`).join('')}
-            </select>
-          </div>
+      ${existing ? `
+        <div class="seg seg-soft">
+          <button type="button" data-edit-step="2">Rules</button>
+          <button type="button" class="active" data-edit-step="3">Details</button>
         </div>
-
+      ` : ''}
+      <div class="card row" style="padding:10px 12px;background:var(--bg);gap:10px;">
+        <div class="avatar" style="width:32px;height:32px;font-size:11px;background:${isCustom ? d.customColor : firm.color}">${esc((isCustom ? (v.short || displayFirm.slice(0, 2)) : firm.short).toUpperCase())}</div>
+        <div style="font-size:12px;">
+          <strong>${esc(displayFirm)}</strong>
+          <div class="muted">${isF ? 'Futures' : 'CFD'} · ${modelLabel} · ${esc(v.phase)} · ${fmtUsd(v.size)}</div>
+        </div>
+      </div>
+      <form id="accDetailForm" class="stack" style="gap:12px;">
         <div class="field">
-          <label>Account Size ($) — Quick Pick or Custom</label>
-          <div class="size-pills">
-            ${ACCOUNT_SIZES.map((sz) => `<button type="button" class="size-pill ${Number(v.size) === sz ? 'active' : ''}" data-pick-size="${sz}">$${sz >= 1000 ? `${sz / 1000}K` : sz}</button>`).join('')}
-          </div>
-          <input name="size" id="accSizeInput" type="number" value="${v.size}" class="num" />
+          <label>Account Name</label>
+          <input name="nickname" required value="${esc(v.nickname || '')}" placeholder="e.g. 50K Combine #1" />
         </div>
-
+        <div class="field">
+          <label>Current Balance ($)</label>
+          <input name="balance" id="accBalInput" type="number" step="0.01" required value="${v.balance}" class="num" />
+        </div>
         <div class="grid-2">
-          <div class="field"><label>Account Nickname</label><input name="nickname" required value="${esc(v.nickname)}" placeholder="e.g. 100K Eval #1" /></div>
-          <div class="field"><label>Current Balance ($)</label><input name="balance" id="accBalInput" type="number" value="${v.balance}" class="num" /></div>
-          <div class="field"><label>Profit Target ($ · 0=none)</label><input name="profitTargetUsd" type="number" value="${v.profitTargetUsd}" class="num" /></div>
-          <div class="field"><label>Max Drawdown ($)</label><input name="maxDdUsd" type="number" value="${v.maxDdUsd}" class="num" /></div>
-          <div class="field"><label>Daily Loss Limit ($ · 0=none)</label><input name="dllUsd" type="number" value="${v.dllUsd}" class="num" /></div>
-          <div class="field"><label>Drawdown Mode</label><select name="ddMode">${(isF ? ['EOD Trailing', 'Intraday Trailing', 'Static'] : ['Static', 'Trailing']).map((m) => `<option ${v.ddMode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
-          <div class="field"><label class="teal">Consistency Rule (% · 0=none)</label><input name="consistencyPct" type="number" value="${v.consistencyPct || 0}" class="num" /></div>
-          <div class="field"><label class="teal">Inactivity Alert (days)</label><input name="inactivityDays" type="number" value="${v.inactivityDays || 30}" class="num" /></div>
-          ${isF ? `
-            <div class="field"><label>Max Contracts</label><input name="maxContracts" value="${esc(v.maxContracts || '')}" placeholder="5 Minis / 50 Micros" /></div>
-            <div class="field"><label>Flat By Time</label><input name="flatByTime" value="${esc(v.flatByTime || '')}" placeholder="4:10 PM ET" /></div>
-          ` : `
-            <div class="field"><label>News Rule</label><input name="newsRule" value="${esc(v.newsRule || '')}" placeholder="Restricted ±2m" /></div>
-            <div class="field"><label>Weekend Holding</label><input name="weekendRule" value="${esc(v.weekendRule || '')}" placeholder="Yes / No" /></div>
-          `}
+          <div class="field">
+            <label>When Started</label>
+            <input name="startedAt" type="date" required value="${esc(v.startedAt || TODAY_ISO)}" class="num" />
+          </div>
+          <div class="field">
+            <label>What You Paid ($)</label>
+            <input name="purchaseFee" type="number" step="0.01" min="0" value="${v.purchaseFee === '' ? '' : v.purchaseFee}" placeholder="e.g. 49" class="num" />
+          </div>
         </div>
-        <div class="row" style="justify-content:flex-end;">
-          ${!existing ? `<button type="button" id="backToStep1" class="btn" style="margin-right:auto;">← Back</button>` : ''}
+        <div class="muted" style="font-size:11px;margin-top:-4px;">Amount paid is saved as a Challenge Fee in Payouts &amp; Costs.</div>
+        <div class="row" style="justify-content:flex-end;margin-top:4px;">
+          <button type="button" id="backToStep2" class="btn" style="margin-right:auto;">← Back</button>
           <button type="button" class="btn" data-close-modal>Cancel</button>
           <button type="submit" class="btn btn-primary">${existing ? 'Save Changes' : 'Add Account'}</button>
         </div>
@@ -1667,83 +2006,27 @@ function renderAddEditModal() {
     </div>
   `);
 
-  const backBtn = document.getElementById('backToStep1');
-  if (backBtn) backBtn.onclick = () => { addAccDraft.step = 1; renderAddEditModal(); };
-
-  document.querySelectorAll('[data-swatch]').forEach((s) => {
-    s.onclick = () => {
-      addAccDraft.customColor = s.dataset.swatch;
-      document.querySelectorAll('[data-swatch]').forEach((el) => el.classList.toggle('active', el === s));
-    };
-  });
-
-  document.querySelectorAll('[data-pick-size]').forEach((p) => {
-    p.onclick = () => {
-      const sz = Number(p.dataset.pickSize);
-      document.getElementById('accSizeInput').value = sz;
-      if (!existing) document.getElementById('accBalInput').value = sz;
-      document.querySelectorAll('[data-pick-size]').forEach((el) => el.classList.toggle('active', el === p));
-    };
-  });
-
-  document.getElementById('accModelSelect').onchange = (e) => {
-    const sel = document.getElementById('accPhaseSelect');
-    if (e.target.value === 'instant') sel.value = 'Instant';
-    else if (sel.value === 'Instant') sel.value = 'Phase 1';
+  const captureStep3 = () => {
+    const form = document.getElementById('accDetailForm');
+    if (!form) return;
+    const fd = new FormData(form);
+    v.nickname = String(fd.get('nickname') || '').trim();
+    const rawBal = fd.get('balance');
+    v.balance = rawBal === '' ? v.size : Number(rawBal);
+    v.startedAt = fd.get('startedAt') || TODAY_ISO;
+    v.purchaseFee = fd.get('purchaseFee') === '' ? '' : Number(fd.get('purchaseFee'));
   };
 
-  document.getElementById('accRuleForm').onsubmit = async (e) => {
+  document.getElementById('accBalInput').oninput = () => { d.balanceTouched = true; };
+  document.getElementById('backToStep2').onclick = () => { captureStep3(); addAccDraft.step = 2; renderAddEditModal(); };
+  document.querySelectorAll('[data-edit-step]').forEach((b) => {
+    b.onclick = () => { captureStep3(); addAccDraft.step = Number(b.dataset.editStep); renderAddEditModal(); };
+  });
+
+  document.getElementById('accDetailForm').onsubmit = async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const chosenFirmName = isCustom ? String(fd.get('customFirmName') || 'Custom Firm').trim() : firm.name;
-    const chosenShort = isCustom
-      ? (String(fd.get('customShort') || '').trim() || chosenFirmName.slice(0, 2)).toUpperCase()
-      : firm.short;
-    const chosenType = isCustom ? (fd.get('customType') || d.type) : firm.type;
-    const chosenModel = fd.get('accountModel') || '2-step';
-    const chosenPhase = chosenModel === 'instant' && !existing ? 'Instant' : (fd.get('phase') || 'Phase 1');
-    const size = Number(fd.get('size')) || 50000;
-    const balance = Number(fd.get('balance')) || size;
-
-    const fields = {
-      firmName: chosenFirmName,
-      short: chosenShort,
-      color: isCustom ? addAccDraft.customColor : firm.color,
-      type: chosenType,
-      platform: fd.get('platform') || firm.platforms[0],
-      accountModel: chosenModel,
-      nickname: fd.get('nickname'),
-      phase: chosenPhase,
-      size,
-      balance,
-      profitTargetUsd: Number(fd.get('profitTargetUsd')) || 0,
-      maxDdUsd: Number(fd.get('maxDdUsd')) || 2000,
-      dllUsd: Number(fd.get('dllUsd')) || 0,
-      ddMode: fd.get('ddMode'),
-      consistencyPct: Number(fd.get('consistencyPct')) || 0,
-      inactivityDays: Number(fd.get('inactivityDays')) || 30,
-      maxContracts: fd.get('maxContracts') || '',
-      flatByTime: fd.get('flatByTime') || '',
-      newsRule: fd.get('newsRule') || firm.newsRule,
-      weekendRule: fd.get('weekendRule') || firm.weekendRule
-    };
-
-    const target = existing || {
-      id: `acc_${Date.now()}`,
-      firmId: isCustom ? `custom_${chosenFirmName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}` : firm.id,
-      accountNumber: '', equity: fields.balance, highWaterMark: fields.balance, dayStartBalance: fields.balance,
-      status: 'Active', failedAtPhase: '', breachReason: '', dllMode: firm.dllMode, lockAtStarting: chosenType === 'Futures',
-      tradingDays: 0, lastTradedDate: TODAY_ISO, profitSplit: firm.defaultSplit, payoutFreq: firm.payoutFreq,
-      startedAt: TODAY_ISO, resets: 0, ledger: []
-    };
-    Object.assign(target, fields); target.equity = target.balance;
-    if (!existing) { state.accounts.unshift(target); ui.activeTab = 'accounts'; ui.accountsSubTab = 'portfolio'; }
-    try {
-      saveLocalSnapshot(state);
-      await upsertAccount(currentUser, target);
-      closeModal(); render();
-      toast(existing ? 'Account updated' : `${chosenFirmName} account added`);
-    } catch (err) { toast(err.message); }
+    captureStep3();
+    await saveAccountDraft(existing, firm, isCustom);
   };
 }
 
