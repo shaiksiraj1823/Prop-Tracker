@@ -1,4 +1,4 @@
-const CACHE_NAME = 'proptrack-shell-v5';
+const CACHE_NAME = 'proptrack-shell-v6';
 const SHELL_ASSETS = [
   './',
   './index.html',

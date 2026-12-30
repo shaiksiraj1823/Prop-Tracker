@@ -650,12 +650,88 @@ function renderJournalToday(trades) {
   `;
 }
 
+function buildEquityCurveSvg(closedChrono) {
+  if (!closedChrono.length) {
+    return `<div class="muted" style="font-size:12px;text-align:center;padding:22px 8px;">Log a closed trade (Win / Loss / Breakeven) to see your equity curve.</div>`;
+  }
+  const pts = [{ label: 'Start', val: 0 }];
+  let cum = 0;
+  closedChrono.forEach((t) => {
+    cum += Number(t.pnl) || 0;
+    pts.push({ label: `${t.date} · ${t.symbol || t.title || 'Trade'}`, val: cum });
+  });
+
+  const W = 620;
+  const H = 150;
+  const padL = 10;
+  const padR = 10;
+  const padT = 14;
+  const padB = 22;
+  const vals = pts.map((p) => p.val);
+  let minV = Math.min(0, ...vals);
+  let maxV = Math.max(0, ...vals);
+  if (maxV === minV) { maxV += 100; minV -= 100; }
+  const span = maxV - minV;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const xOf = (i) => padL + (pts.length === 1 ? plotW : (i / (pts.length - 1)) * plotW);
+  const yOf = (v) => padT + ((maxV - v) / span) * plotH;
+
+  const zeroY = yOf(0);
+  const stroke = cum >= 0 ? 'var(--accent)' : 'var(--danger)';
+  const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(p.val).toFixed(1)}`).join(' ');
+  const areaD = `${lineD} L${xOf(pts.length - 1).toFixed(1)},${zeroY.toFixed(1)} L${xOf(0).toFixed(1)},${zeroY.toFixed(1)} Z`;
+  const dots = pts.length <= 42
+    ? pts.slice(1).map((p, idx) => `<circle cx="${xOf(idx + 1).toFixed(1)}" cy="${yOf(p.val).toFixed(1)}" r="3.2" fill="${p.val >= 0 ? 'var(--accent)' : 'var(--danger)'}" stroke="var(--card)" stroke-width="1.4"><title>${esc(p.label)}: ${fmtUsd(p.val, true)}</title></circle>`).join('')
+    : '';
+  const peak = Math.max(...vals);
+  const trough = Math.min(...vals);
+
+  return `
+    <div class="between" style="margin-bottom:6px;font-size:11px;">
+      <span class="muted" style="font-weight:700;text-transform:uppercase;letter-spacing:0.04em;">Equity Curve · ${closedChrono.length} closed trade${closedChrono.length === 1 ? '' : 's'}</span>
+      <span class="num muted">Peak <strong class="${peak >= 0 ? 'pos' : 'neg'}">${fmtCompactUsd(peak, true)}</strong> · Low <strong class="${trough < 0 ? 'neg' : ''}">${fmtCompactUsd(trough, true)}</strong></span>
+    </div>
+    <svg class="eq-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Equity curve">
+      <line x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${W - padR}" y2="${zeroY.toFixed(1)}" stroke="var(--border)" stroke-width="1.2" stroke-dasharray="4 4" />
+      <path d="${areaD}" fill="${stroke}" opacity="0.13" />
+      <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+      ${dots}
+      <text x="${padL}" y="${H - 4}" fill="var(--muted)" font-size="10">${esc(closedChrono[0].date)}</text>
+      <text x="${W - padR}" y="${H - 4}" fill="var(--muted)" font-size="10" text-anchor="end">${esc(closedChrono[closedChrono.length - 1].date)}</text>
+    </svg>
+  `;
+}
+
 function renderJournalTrades(trades) {
   const closed = trades.filter((t) => ['Win', 'Loss', 'Breakeven'].includes(t.outcome));
-  const gp = closed.filter((t) => t.pnl > 0).reduce((s, t) => s + t.pnl, 0);
-  const gl = Math.abs(closed.filter((t) => t.pnl < 0).reduce((s, t) => s + t.pnl, 0));
+  const wins = closed.filter((t) => t.outcome === 'Win' || (t.outcome !== 'Loss' && Number(t.pnl) > 0));
+  const losses = closed.filter((t) => t.outcome === 'Loss' || (t.outcome !== 'Win' && Number(t.pnl) < 0));
+  const beCount = Math.max(0, closed.length - wins.length - losses.length);
+  const gp = closed.filter((t) => (Number(t.pnl) || 0) > 0).reduce((s, t) => s + Number(t.pnl), 0);
+  const gl = Math.abs(closed.filter((t) => (Number(t.pnl) || 0) < 0).reduce((s, t) => s + Number(t.pnl), 0));
   const net = gp - gl;
   const openN = trades.filter((t) => t.outcome === 'Open').length;
+
+  const decidedN = wins.length + losses.length;
+  const winRate = decidedN > 0 ? (wins.length / decidedN) * 100 : null;
+  const pf = gl > 0 ? gp / gl : (gp > 0 ? Infinity : null);
+  const pfText = pf === null ? '—' : !Number.isFinite(pf) ? '∞' : pf.toFixed(2);
+  const avgWin = wins.length ? gp / wins.length : 0;
+  const avgLoss = losses.length ? gl / losses.length : 0;
+  const rr = avgLoss > 0 ? avgWin / avgLoss : null;
+
+  const byDay = {};
+  closed.forEach((t) => { byDay[t.date] = (byDay[t.date] || 0) + (Number(t.pnl) || 0); });
+  const dayEntries = Object.entries(byDay);
+  const bestDayEntry = dayEntries.length ? dayEntries.reduce((best, cur) => (cur[1] > best[1] ? cur : best)) : null;
+
+  const closedChrono = [...closed].sort((a, b) => {
+    const c = (a.date || '').localeCompare(b.date || '');
+    if (c !== 0) return c;
+    const ct = (a.time || '').localeCompare(b.time || '');
+    return ct !== 0 ? ct : (a.id || '').localeCompare(b.id || '');
+  });
 
   return `
     <div class="stack">
@@ -663,13 +739,44 @@ function renderJournalTrades(trades) {
         ${['All', 'Win', 'Loss', 'Breakeven', 'Open', 'Cancelled'].map((st) => `<button type="button" class="pill ${ui.journalStatusFilter === st ? 'active' : ''}" data-j-st="${st}">${st === 'Open' ? 'In Trade (Open)' : st}</button>`).join('')}
       </div>
 
-      <div class="card stack">
-        <div style="font-size:12px;font-weight:700;" class="muted">Account Overview · ${closed.length} closed · ${openN} open</div>
-        <div class="grid-3">
-          <div style="background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:12px;"><div class="kpi-label">NET P&amp;L</div><div class="kpi-val num ${net < 0 ? 'neg' : ''}">${fmtUsd(net, true)}</div></div>
-          <div style="background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:12px;"><div class="kpi-label">GROSS PROFIT</div><div class="kpi-val num pos">${fmtUsd(gp)}</div></div>
-          <div style="background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:12px;"><div class="kpi-label">GROSS LOSS</div><div class="kpi-val num neg">${fmtUsd(gl)}</div></div>
+      <div class="card stack" style="gap:12px;">
+        <div class="between">
+          <div style="font-size:12px;font-weight:700;" class="muted">Performance Analytics · ${closed.length} closed · ${openN} open</div>
+          ${net !== 0 ? `<span class="badge ${net > 0 ? 'badge-win' : 'badge-loss'} num">${fmtUsd(net, true)}</span>` : ''}
         </div>
+        <div class="kpi-grid-6">
+          <div class="kpi-tile">
+            <div class="kpi-label">NET P&amp;L</div>
+            <div class="kpi-val num ${net < 0 ? 'neg' : net > 0 ? 'pos' : ''}">${fmtUsd(net, true)}</div>
+            <div class="kpi-sub num">+${fmtCompactUsd(gp)} / -${fmtCompactUsd(gl)}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">WIN RATE</div>
+            <div class="kpi-val num ${winRate === null ? '' : winRate >= 50 ? 'pos' : 'neg'}">${winRate === null ? '—' : `${winRate.toFixed(1)}%`}</div>
+            <div class="kpi-sub num">${wins.length}W · ${losses.length}L${beCount ? ` · ${beCount}BE` : ''}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">PROFIT FACTOR</div>
+            <div class="kpi-val num ${pf === null ? '' : pf >= 1 ? 'pos' : 'neg'}">${pfText}</div>
+            <div class="kpi-sub">${pf === null ? 'No losses yet' : pf >= 1.5 ? 'Strong edge' : pf >= 1 ? 'Profitable' : 'Below 1.0'}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">AVG WIN</div>
+            <div class="kpi-val num pos">${wins.length ? fmtUsd(avgWin) : '—'}</div>
+            <div class="kpi-sub num">${rr !== null ? `R:R ${rr.toFixed(2)}` : '—'}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">AVG LOSS</div>
+            <div class="kpi-val num neg">${losses.length ? `-${fmtUsd(avgLoss)}` : '—'}</div>
+            <div class="kpi-sub num">${losses.length} losing trade${losses.length === 1 ? '' : 's'}</div>
+          </div>
+          <div class="kpi-tile">
+            <div class="kpi-label">BEST DAY</div>
+            <div class="kpi-val num ${bestDayEntry && bestDayEntry[1] > 0 ? 'pos' : bestDayEntry && bestDayEntry[1] < 0 ? 'neg' : ''}">${bestDayEntry ? fmtUsd(bestDayEntry[1], true) : '—'}</div>
+            <div class="kpi-sub num">${bestDayEntry ? esc(bestDayEntry[0]) : 'No closed days'}</div>
+          </div>
+        </div>
+        <div class="eq-chart-wrap">${buildEquityCurveSvg(closedChrono)}</div>
       </div>
 
       ${trades.length === 0 ? `<div class="empty">No trades logged yet.</div>` : trades.map((t) => {
@@ -729,13 +836,59 @@ function renderAccounts() {
       </div>
 
       <div class="between">
-        <div class="seg">
-          ${[['portfolio', 'My Accounts'], ['directory', 'Firms Directory'], ['payouts', 'Payouts & Costs']].map(([id, lbl]) => `<button type="button" class="${sub === id ? 'active' : ''}" data-acc-sub="${id}">${lbl}</button>`).join('')}
+        <div class="seg-wrap">
+          <div class="seg">
+            ${[['portfolio', 'My Accounts'], ['directory', 'Firms Directory'], ['payouts', 'Payouts & Costs'], ['tools', 'Tools']].map(([id, lbl]) => `<button type="button" class="${sub === id ? 'active' : ''}" data-acc-sub="${id}">${lbl}</button>`).join('')}
+          </div>
         </div>
         ${sub === 'portfolio' ? `<div class="seg seg-soft">${['All', 'CFD', 'Futures'].map((t) => `<button type="button" class="${ui.accountsAssetFilter === t ? 'active' : ''}" data-acc-type="${t}">${t}</button>`).join('')}</div>` : ''}
       </div>
 
-      ${sub === 'portfolio' ? renderAccountsPortfolio() : sub === 'directory' ? renderDirectory() : renderPayouts()}
+      ${sub === 'portfolio' ? renderAccountsPortfolio() : sub === 'directory' ? renderDirectory() : sub === 'payouts' ? renderPayouts() : renderPropTools()}
+    </div>
+  `;
+}
+
+function buildAccountMetersMarkup(acc, m) {
+  const ddCls = m.ddUsedPct > 75 ? 'danger' : m.ddUsedPct > 45 ? 'warn' : 'ok';
+  const showTarget = acc.profitTargetUsd > 0 && acc.phase !== 'Funded' && acc.phase !== 'Instant' && acc.phase !== 'Live';
+  const targetPct = showTarget ? Math.min(100, Math.max(0, (m.profit / Math.max(1, acc.profitTargetUsd)) * 100)) : 0;
+  const targetHit = showTarget && m.profit >= acc.profitTargetUsd;
+  const showCons = Number(acc.consistencyPct) > 0;
+  const consWidth = showCons ? Math.min(100, Math.max(0, m.currentConsistency)) : 0;
+  const consLimitPos = showCons ? Math.min(99, Math.max(1, Number(acc.consistencyPct))) : 0;
+
+  return `
+    <div class="meter-group">
+      <div>
+        <div class="meter-head">
+          <span class="muted">${esc(acc.ddMode)} DD ${m.ddLocked ? '(Locked)' : ''}</span>
+          <strong class="num">${fmtUsd(m.ddRemaining)} left <span class="muted" style="font-weight:600;">(${m.ddUsedPct.toFixed(0)}% used)</span></strong>
+        </div>
+        <div class="bar"><div class="${ddCls}" style="width:${m.ddUsedPct.toFixed(1)}%;"></div></div>
+      </div>
+      ${showTarget ? `
+        <div>
+          <div class="meter-head">
+            <span class="muted">Profit Target</span>
+            <strong class="num ${targetHit ? 'pos' : ''}">${fmtUsd(Math.max(0, m.profit))} / ${fmtUsd(acc.profitTargetUsd)} <span class="muted" style="font-weight:600;">(${targetPct.toFixed(0)}%)</span></strong>
+          </div>
+          <div class="bar"><div class="${targetHit ? 'ok' : ''}" style="width:${targetPct.toFixed(1)}%;"></div></div>
+        </div>
+      ` : ''}
+      ${showCons ? `
+        <div>
+          <div class="meter-head">
+            <span class="muted">Best Day Share (limit ${acc.consistencyPct}%)</span>
+            <strong class="num ${m.consistencyViolated ? 'neg' : m.currentConsistency > 0 ? 'pos' : ''}">${m.currentConsistency.toFixed(0)}% / ${acc.consistencyPct}%</strong>
+          </div>
+          <div class="bar-wrap">
+            <div class="bar"><div class="${m.consistencyViolated ? 'warn' : 'ok'}" style="width:${consWidth.toFixed(1)}%;"></div></div>
+            <div class="bar-limit-tick" style="left:${consLimitPos}%;" title="Limit: ${acc.consistencyPct}%"></div>
+          </div>
+          ${m.consistencyViolated && m.extraNeeded > 0 ? `<div class="meter-hint num">Need +${fmtUsd(m.extraNeeded)} more profit to pass ${acc.consistencyPct}% rule</div>` : ''}
+        </div>
+      ` : ''}
     </div>
   `;
 }
@@ -805,13 +958,10 @@ function renderAccountsPortfolio() {
               <div><div class="kpi-label">Balance</div><strong class="num" style="font-size:17px;">${fmtUsd(acc.balance)}</strong></div>
               <div style="text-align:right;"><div class="kpi-label">P&amp;L</div><strong class="num ${m.profit >= 0 ? 'pos' : 'neg'}">${fmtUsd(m.profit, true)} (${m.profitPct >= 0 ? '+' : ''}${m.profitPct.toFixed(1)}%)</strong></div>
             </div>
-            <div>
-              <div class="between" style="font-size:12px;margin-bottom:5px;"><span class="muted">${esc(acc.ddMode)} DD ${m.ddLocked ? '(Locked)' : ''}</span><strong class="num">${fmtUsd(m.ddRemaining)} left</strong></div>
-              <div class="bar"><div class="${m.ddUsedPct > 75 ? 'danger' : m.ddUsedPct > 45 ? 'warn' : ''}" style="width:${m.ddUsedPct}%;"></div></div>
-            </div>
+            ${buildAccountMetersMarkup(acc, m)}
             <div class="row" style="font-size:11px;">
-              ${acc.consistencyPct > 0 ? `<span class="badge ${m.consistencyViolated ? 'badge-caution' : ''}">Cons ${m.currentConsistency.toFixed(0)}% / ${acc.consistencyPct}%</span>` : ''}
               <span class="badge ${m.isInactiveBreachRisk ? 'badge-risk' : ''}">Last trade: ${m.daysInactive}d / ${acc.inactivityDays || 30}d</span>
+              ${acc.maxDdUsd > 0 && m.totalFees > 0 ? `<span class="badge num" title="Initial fee per $1K of drawdown buffer">$${(m.totalFees / (acc.maxDdUsd / 1000)).toFixed(0)} / $1K DD</span>` : ''}
               <span style="margin-left:auto;font-weight:700;" class="num ${m.netCash >= 0 ? 'pos' : 'muted'}">ROI ${fmtUsd(m.netCash, true)}</span>
             </div>
           </div>`;
@@ -879,6 +1029,198 @@ function renderPayouts() {
       </div>
     </div>
   `;
+}
+
+function renderPropTools() {
+  const realTotalFees = state.accounts.reduce((sum, a) => sum + getAccountMetrics(a).totalFees, 0);
+  const accOptions = state.accounts.map((a) => `<option value="${a.id}">${esc(a.firmName)} — ${esc(a.nickname)} (${fmtUsd(a.size)})</option>`).join('');
+
+  return `
+    <div class="stack">
+      <div class="card stack" style="gap:12px;">
+        <div class="between">
+          <div>
+            <strong>1. Consistency Rule Calculator</strong>
+            <div class="muted" style="font-size:12px;">Check if your best day breaks a payout rule and how much more profit you need.</div>
+          </div>
+          ${state.accounts.length ? `<select id="toolConsAcc" style="width:auto;max-width:220px;"><option value="">Load from account...</option>${accOptions}</select>` : ''}
+        </div>
+        <div class="grid-3">
+          <div class="field"><label>Total Profit ($)</label><input id="toolConsProfit" type="number" step="0.01" value="3000" class="num" /></div>
+          <div class="field"><label>Best Single Day ($)</label><input id="toolConsBest" type="number" step="0.01" value="1500" class="num" /></div>
+          <div class="field"><label>Rule Limit (%)</label><input id="toolConsLimit" type="number" step="1" min="1" max="100" value="40" class="num" /></div>
+        </div>
+        <div id="toolConsOut"></div>
+      </div>
+
+      <div class="card stack" style="gap:12px;">
+        <div class="between">
+          <div>
+            <strong>2. Payout Estimator</strong>
+            <div class="muted" style="font-size:12px;">Estimate your take-home payout after profit split and optional safety buffer.</div>
+          </div>
+          ${state.accounts.length ? `<select id="toolPayAcc" style="width:auto;max-width:220px;"><option value="">Load from account...</option>${accOptions}</select>` : ''}
+        </div>
+        <div class="grid-4">
+          <div class="field"><label>Account Size ($)</label><input id="toolPaySize" type="number" value="50000" class="num" /></div>
+          <div class="field"><label>Target Return (%)</label><input id="toolPayRet" type="number" step="0.1" value="6" class="num" /></div>
+          <div class="field"><label>Profit Split (%)</label><input id="toolPaySplit" type="number" min="1" max="100" value="90" class="num" /></div>
+          <div class="field"><label>Buffer Kept ($)</label><input id="toolPayBuf" type="number" min="0" value="0" class="num" /></div>
+        </div>
+        <div id="toolPayOut" class="tool-result"></div>
+      </div>
+
+      <div class="card stack" style="gap:12px;">
+        <div class="between">
+          <div>
+            <strong>3. Funding Cost &amp; Pass Rate Calculator</strong>
+            <div class="muted" style="font-size:12px;">See what it actually costs to get funded and your price per $1K drawdown.</div>
+          </div>
+          ${realTotalFees > 0 ? `<button type="button" id="toolUseRealFees" class="btn btn-sm btn-soft">My Real Spend: ${fmtUsd(realTotalFees)}</button>` : ''}
+        </div>
+        <div class="grid-4">
+          <div class="field"><label>Challenge Fee ($)</label><input id="toolCostFee" type="number" min="0" value="99" class="num" /></div>
+          <div class="field"><label>Activation Fee ($)</label><input id="toolCostAct" type="number" min="0" value="0" class="num" /></div>
+          <div class="field"><label>Expected Pass Rate (%)</label><input id="toolCostPass" type="number" min="1" max="100" value="35" class="num" /></div>
+          <div class="field"><label>Max Drawdown ($)</label><input id="toolCostDd" type="number" min="100" value="2000" class="num" /></div>
+        </div>
+        <div class="field" style="max-width:220px;">
+          <label>Account Size ($) <span class="muted">(for break-even %)</span></label>
+          <input id="toolCostSize" type="number" min="1000" value="50000" class="num" />
+        </div>
+        <div id="toolCostOut" class="tool-result"></div>
+      </div>
+    </div>
+  `;
+}
+
+function bindPropToolsEvents() {
+  const cProfit = document.getElementById('toolConsProfit');
+  if (!cProfit) return;
+
+  // 1) Consistency Calculator
+  const calcCons = () => {
+    const total = Math.max(0, Number(document.getElementById('toolConsProfit').value) || 0);
+    const best = Math.max(0, Number(document.getElementById('toolConsBest').value) || 0);
+    const limit = Math.min(100, Math.max(1, Number(document.getElementById('toolConsLimit').value) || 40));
+    const share = total > 0 ? (best / total) * 100 : 0;
+    const violated = total > 0 && share > limit;
+    const minTotalNeeded = best > 0 ? Math.ceil(best / (limit / 100)) : 0;
+    const extra = violated ? Math.max(0, minTotalNeeded - total) : 0;
+    const barW = Math.min(100, Math.max(0, share));
+    const tickPos = Math.min(99, Math.max(1, limit));
+
+    document.getElementById('toolConsOut').innerHTML = `
+      <div class="stack" style="gap:8px;background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:12px;">
+        <div class="between">
+          <span class="muted" style="font-size:12px;">Best Day Share</span>
+          <div class="row" style="gap:8px;">
+            <strong class="num ${violated ? 'neg' : 'pos'}" style="font-size:15px;">${share.toFixed(1)}% / ${limit}%</strong>
+            <span class="badge ${total === 0 ? '' : violated ? 'badge-caution' : 'badge-win'}">${total === 0 ? 'Enter profit' : violated ? 'Over Limit' : 'Passes'}</span>
+          </div>
+        </div>
+        <div class="bar-wrap">
+          <div class="bar"><div class="${violated ? 'warn' : 'ok'}" style="width:${barW.toFixed(1)}%;"></div></div>
+          <div class="bar-limit-tick" style="left:${tickPos}%;" title="Limit ${limit}%"></div>
+        </div>
+        <div class="muted num" style="font-size:12px;">
+          ${total === 0
+            ? 'Enter your total profit and best day to check eligibility.'
+            : violated
+              ? `Need <strong class="neg">+${fmtUsd(extra)}</strong> more profit (total <strong class="num">${fmtUsd(minTotalNeeded)}</strong>) to satisfy the ${limit}% rule.`
+              : `Eligible for payout! Your best day is <strong>${(limit - share).toFixed(1)}%</strong> below the ${limit}% cap.`}
+        </div>
+      </div>
+    `;
+  };
+
+  ['toolConsProfit', 'toolConsBest', 'toolConsLimit'].forEach((id) => {
+    document.getElementById(id).oninput = calcCons;
+  });
+  const cAcc = document.getElementById('toolConsAcc');
+  if (cAcc) {
+    cAcc.onchange = (e) => {
+      const acc = getAccount(e.target.value);
+      if (!acc) return;
+      const m = getAccountMetrics(acc);
+      document.getElementById('toolConsProfit').value = Math.max(0, Math.round(m.profit));
+      document.getElementById('toolConsBest').value = Math.max(0, Math.round(m.bestDay));
+      document.getElementById('toolConsLimit').value = acc.consistencyPct > 0 ? acc.consistencyPct : 40;
+      calcCons();
+    };
+  }
+  calcCons();
+
+  // 2) Payout Estimator
+  const calcPay = () => {
+    const size = Math.max(0, Number(document.getElementById('toolPaySize').value) || 0);
+    const retPct = Math.max(0, Number(document.getElementById('toolPayRet').value) || 0);
+    const split = Math.min(100, Math.max(1, Number(document.getElementById('toolPaySplit').value) || 90));
+    const buf = Math.max(0, Number(document.getElementById('toolPayBuf').value) || 0);
+    const gross = size * (retPct / 100);
+    const withdrawable = Math.max(0, gross - buf);
+    const net = withdrawable * (split / 100);
+
+    document.getElementById('toolPayOut').innerHTML = `
+      <div class="tool-result-cell"><div class="kpi-label">Gross Profit</div><div class="tool-num num">${fmtUsd(gross)}</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Withdrawable (after buffer)</div><div class="tool-num num">${fmtUsd(withdrawable)}</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Your Net Payout (${split}%)</div><div class="tool-num num pos">${fmtUsd(net)}</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Firm Keeps (${(100 - split).toFixed(0)}%)</div><div class="tool-num num muted">${fmtUsd(withdrawable - net)}</div></div>
+    `;
+  };
+
+  ['toolPaySize', 'toolPayRet', 'toolPaySplit', 'toolPayBuf'].forEach((id) => {
+    document.getElementById(id).oninput = calcPay;
+  });
+  const pAcc = document.getElementById('toolPayAcc');
+  if (pAcc) {
+    pAcc.onchange = (e) => {
+      const acc = getAccount(e.target.value);
+      if (!acc) return;
+      document.getElementById('toolPaySize').value = acc.size || 50000;
+      document.getElementById('toolPaySplit').value = acc.profitSplit || 80;
+      document.getElementById('toolPayBuf').value = acc.payoutBufferUsd || 0;
+      calcPay();
+    };
+  }
+  calcPay();
+
+  // 3) True Funding Cost & Pass Rate Calculator
+  const calcCost = () => {
+    const fee = Math.max(0, Number(document.getElementById('toolCostFee').value) || 0);
+    const act = Math.max(0, Number(document.getElementById('toolCostAct').value) || 0);
+    const passPct = Math.min(100, Math.max(1, Number(document.getElementById('toolCostPass').value) || 35));
+    const dd = Math.max(100, Number(document.getElementById('toolCostDd').value) || 2000);
+    const size = Math.max(1000, Number(document.getElementById('toolCostSize').value) || 50000);
+
+    const attempts = 100 / passPct;
+    const expectedTotal = (fee * attempts) + act;
+    const pricePer1kDd = fee / (dd / 1000);
+    const breakEvenPct = ((expectedTotal / 0.8) / size) * 100;
+
+    document.getElementById('toolCostOut').innerHTML = `
+      <div class="tool-result-cell"><div class="kpi-label">Expected Cost to Get Funded</div><div class="tool-num num ${expectedTotal > 0 ? 'neg' : ''}">${fmtUsd(expectedTotal)}</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Avg Attempts to Pass</div><div class="tool-num num">${attempts.toFixed(1)}×</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Price per $1K Drawdown</div><div class="tool-num num">${fmtUsd(pricePer1kDd)}</div></div>
+      <div class="tool-result-cell"><div class="kpi-label">Break-Even Return (80% split)</div><div class="tool-num num">${breakEvenPct.toFixed(2)}%</div></div>
+    `;
+  };
+
+  ['toolCostFee', 'toolCostAct', 'toolCostPass', 'toolCostDd', 'toolCostSize'].forEach((id) => {
+    document.getElementById(id).oninput = calcCost;
+  });
+  const realBtn = document.getElementById('toolUseRealFees');
+  if (realBtn) {
+    realBtn.onclick = () => {
+      const realTotalFees = state.accounts.reduce((sum, a) => sum + getAccountMetrics(a).totalFees, 0);
+      document.getElementById('toolCostFee').value = Math.round(realTotalFees);
+      document.getElementById('toolCostAct').value = 0;
+      document.getElementById('toolCostPass').value = 100;
+      calcCost();
+      toast('Loaded your total real fees');
+    };
+  }
+  calcCost();
 }
 
 // =============================================================================
@@ -1043,6 +1385,7 @@ function bindPageEvents() {
     document.querySelectorAll('[data-dir-type]').forEach((b) => { b.onclick = () => { ui.directoryFilter = b.dataset.dirType; render(); }; });
     bindDirectoryButtons();
     const al = document.getElementById('addLedgerBtn'); if (al) al.onclick = () => openLedgerModal();
+    if (ui.accountsSubTab === 'tools') bindPropToolsEvents();
   } else {
     document.querySelectorAll('[data-set-theme]').forEach((b) => {
       b.onclick = async () => { state.settings.theme = b.dataset.setTheme; applyTheme(); await persistSettings(); render(); toast(`Theme: ${b.dataset.setTheme}`); };
@@ -1422,6 +1765,7 @@ function openAccountDetailModal(id) {
         <div class="card" style="padding:12px;"><div class="kpi-label">Inactivity</div><strong class="num ${m.isInactiveBreachRisk ? 'neg' : ''}">${m.daysInactive} / ${acc.inactivityDays || 30}d</strong></div>
         <div class="card" style="padding:12px;"><div class="kpi-label">${isF ? 'Max Contracts' : 'News Rule'}</div><strong>${esc(isF ? (acc.maxContracts || '—') : acc.newsRule)}</strong></div>
       </div>
+      <div class="card" style="padding:12px 14px;background:var(--bg);">${buildAccountMetersMarkup(acc, m)}</div>
       <div class="row">
         <button type="button" id="detAddTrade" class="btn btn-primary">+ Add Journal Trade</button>
         ${nextPhase ? `<button type="button" id="detPassPhase" class="btn btn-soft">Pass ${esc(acc.phase)} → ${nextPhase}</button>` : ''}
