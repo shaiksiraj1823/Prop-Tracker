@@ -33,6 +33,10 @@ let currentUser = null;
 let deferredInstallPrompt = null;
 let calendarFeed = { updated_at: null, source: 'Loading...', events: [] };
 let myFeedback = [];
+const APP_VERSION = 'v7';
+let swRegistration = null;
+let waitingWorker = null;
+let swRefreshing = false;
 
 const ui = {
   activeTab: 'calendar',
@@ -1327,6 +1331,14 @@ function renderSettings() {
 
       <div class="card between">
         <div>
+          <strong>App Updates (${APP_VERSION})</strong>
+          <div class="muted" style="font-size:12px;">${waitingWorker ? 'A new version is ready — tap Update Now!' : 'You are checked automatically when reopening the app.'}</div>
+        </div>
+        <button type="button" id="checkUpdateBtn" class="btn btn-sm ${waitingWorker ? 'btn-primary' : ''}">${waitingWorker ? 'Update Now' : 'Check for Updates'}</button>
+      </div>
+
+      <div class="card between">
+        <div>
           <strong>Account &amp; Storage</strong>
           <div class="muted" style="font-size:12px;">${currentUser ? `Signed in as ${esc(currentUser.email)}` : 'Running in Local Preview mode.'}</div>
         </div>
@@ -1427,6 +1439,30 @@ function bindPageEvents() {
         toast('iPhone: Share → Add to Home Screen · Android/Chrome: Menu → Install App');
       }
     };
+    const cuBtn = document.getElementById('checkUpdateBtn');
+    if (cuBtn) {
+      cuBtn.onclick = async () => {
+        if (waitingWorker) { applyAppUpdate(); return; }
+        if (!swRegistration) { toast('No updates available right now'); return; }
+        cuBtn.disabled = true;
+        cuBtn.textContent = 'Checking...';
+        try {
+          await swRegistration.update();
+          setTimeout(() => {
+            if (waitingWorker || swRegistration.installing) {
+              if (waitingWorker) showUpdateBanner(waitingWorker);
+              else toast('Downloading update...');
+            } else {
+              toast(`You are on the latest version (${APP_VERSION})`);
+            }
+            if (ui.activeTab === 'settings') render();
+          }, 900);
+        } catch {
+          toast('Could not check right now — try again when online');
+          if (ui.activeTab === 'settings') render();
+        }
+      };
+    }
     document.getElementById('exportJsonBtn').onclick = () => {
       const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
       const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'proptrack-backup.json'; a.click();
@@ -2505,8 +2541,57 @@ window.addEventListener('beforeinstallprompt', (e) => {
   if (ui.activeTab === 'settings') render();
 });
 
+function showUpdateBanner(worker) {
+  waitingWorker = worker;
+  const banner = document.getElementById('updateBanner');
+  if (banner) banner.classList.remove('hidden');
+  if (ui.activeTab === 'settings') render();
+}
+
+function applyAppUpdate() {
+  if (!waitingWorker) { window.location.reload(); return; }
+  const btn = document.getElementById('updateNowBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Updating...'; }
+  waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+}
+
+document.getElementById('updateNowBtn').onclick = () => applyAppUpdate();
+document.getElementById('updateDismissBtn').onclick = () => {
+  document.getElementById('updateBanner').classList.add('hidden');
+};
+
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    swRegistration = reg;
+
+    if (reg.waiting && navigator.serviceWorker.controller) {
+      showUpdateBanner(reg.waiting);
+    }
+
+    reg.addEventListener('updatefound', () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', () => {
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+          showUpdateBanner(installing);
+        }
+      });
+    });
+
+    // Check for new versions whenever mobile user brings the app back to foreground
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') reg.update().catch(() => {});
+    });
+
+    // Periodic check every 30 minutes while kept open
+    setInterval(() => { reg.update().catch(() => {}); }, 30 * 60 * 1000);
+  }).catch(() => {});
 }
 
 (async function boot() {

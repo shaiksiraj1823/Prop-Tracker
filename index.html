@@ -64,8 +64,18 @@
     </nav>
   </div>
 
-  <!-- Modal & Toast -->
+  <!-- Modal, Update Banner & Toast -->
   <div id="modalRoot" class="hidden"></div>
+  <div id="updateBanner" class="update-banner hidden" role="status" aria-live="polite">
+    <div class="update-banner-text">
+      <strong>Update available</strong>
+      <span>Tap to load the latest version</span>
+    </div>
+    <div class="row" style="gap:6px;flex-wrap:nowrap;">
+      <button type="button" id="updateNowBtn" class="btn btn-primary btn-sm">Update Now</button>
+      <button type="button" id="updateDismissBtn" class="icon-btn" style="width:28px;height:28px;" aria-label="Dismiss update">×</button>
+    </div>
+  </div>
   <div id="toast" class="toast hidden"><span class="toast-dot"></span><span id="toastMsg"></span></div>
 
   <script type="module" src="./js/app.js"></script>

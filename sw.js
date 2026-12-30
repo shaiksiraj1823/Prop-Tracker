@@ -1,4 +1,4 @@
-const CACHE_NAME = 'proptrack-shell-v6';
+const CACHE_NAME = 'proptrack-shell-v7';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -15,7 +15,7 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
   );
 });
 
@@ -27,6 +27,12 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -34,21 +40,35 @@ self.addEventListener('fetch', (event) => {
   // Never cache live Supabase API calls
   if (request.url.includes('supabase.co')) return;
 
-  // Network-first for calendar data so users always get fresh weekly releases
-  if (request.url.includes('/data/calendar.json')) {
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  const isNavOrCode =
+    request.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('.html') ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css') ||
+    url.pathname.endsWith('/manifest.json') ||
+    url.pathname.endsWith('/data/calendar.json');
+
+  // Network-first for app shell & code so users get fresh updates whenever online
+  if (isNavOrCode) {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
           return res;
         })
-        .catch(() => caches.match(request))
+        .catch(() => caches.match(request).then((hit) => hit || (request.mode === 'navigate' ? caches.match('./index.html') : undefined)))
     );
     return;
   }
 
-  // Cache-first with background fallback for app shell
+  // Cache-first for static icons and images
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
@@ -58,7 +78,7 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         }
         return res;
-      }).catch(() => caches.match('./index.html'));
+      });
     })
   );
 });
